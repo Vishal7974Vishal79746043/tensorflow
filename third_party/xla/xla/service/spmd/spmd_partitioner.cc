@@ -109,6 +109,38 @@ namespace spmd {
 namespace {
 using hlo_sharding_util::GroupedSharding;
 
+// Heuristic limits for narrow-boundary dynamic-update-slice localization.
+// Maximum instructions visited per NarrowBoundaryLocalizer attempt before
+// falling back.
+constexpr int kNarrowBoundaryMaxVisited = 128;
+// Maximum shard-count ratio when regrouping a transposed halo dimension across
+// mesh axes with different shard counts.
+constexpr int64_t kNarrowBoundaryMaxRegroupFactor = 16;
+// Maximum ratio between pre-halo source elements and the requested window
+// elements before declining halo-sliced extraction (avoids permuting full
+// shards to crop out a tiny slice).
+constexpr int64_t kNarrowBoundaryMaxPreHaloToWindowRatio = 2;
+// Maximum total unary-op clones permitted when distributing a unary chain over
+// (possibly nested) single-use concatenates in ProcessUpdatePiece.
+constexpr size_t kMaxDistributedUnaries = 64;
+// Maximum ratio between a local value's element count and the update piece's
+// active shard element count when evaluating pending distributed unaries.
+constexpr int64_t kMaxUnaryElementCountFactor = 2;
+
+// If `[start, limit)` lies entirely within one shard of size `shard_size`,
+// returns that shard's tile index; otherwise returns nullopt.
+std::optional<int64_t> SingleCoveringShardIndex(int64_t start, int64_t limit,
+                                                int64_t shard_size) {
+  if (shard_size <= 0 || start < 0 || start >= limit) {
+    return std::nullopt;
+  }
+  const int64_t first_shard = start / shard_size;
+  if ((limit - 1) / shard_size != first_shard) {
+    return std::nullopt;
+  }
+  return first_shard;
+}
+
 std::optional<Literal> ClonePadValue(const std::optional<Literal>& pad_value) {
   if (!pad_value.has_value()) {
     return std::nullopt;
@@ -3379,6 +3411,95 @@ absl::Status SpmdPartitioningVisitor::HandleConcatenate(HloInstruction* hlo) {
                                               {hlo->concatenate_dimension()});
 }
 
+namespace {
+
+struct PreSlicedOperand {
+  PartitionedHlo operand;
+  std::vector<int64_t> starts;
+  std::vector<int64_t> limits;
+  std::vector<int64_t> strides;
+};
+
+// Slices unpartitioned dimensions locally before windowed halo exchange on
+// partitioned dimensions so halo exchanges only transfer the sliced extent.
+std::optional<PreSlicedOperand> MaybePreSliceUnpartitionedDims(
+    const Shape& shape, absl::Span<const int64_t> slice_starts,
+    absl::Span<const int64_t> slice_limits,
+    absl::Span<const int64_t> slice_strides, const HloSharding& sharding,
+    const PartitionedHlo& resharded_operand, SpmdBuilder* b) {
+  if (resharded_operand.state().module == nullptr ||
+      !resharded_operand.state()
+           .module->config()
+           .debug_options()
+           .xla_enable_enzyme_comms_opt() ||
+      !sharding.IsTiled() || shape.is_dynamic() ||
+      resharded_operand.base_shape().is_dynamic() ||
+      resharded_operand.hlo()->shape().is_dynamic()) {
+    return std::nullopt;
+  }
+
+  const int64_t rank = shape.dimensions().size();
+  bool has_unpartitioned_slice = false;
+  bool has_partitioned_slice = false;
+  for (int64_t d = 0; d < rank; ++d) {
+    if (slice_starts[d] == 0 &&
+        slice_limits[d] == resharded_operand.base_shape().dimensions(d) &&
+        slice_strides[d] == 1) {
+      continue;
+    }
+    if (sharding.dimension(d) == 1) {
+      has_unpartitioned_slice = true;
+    } else {
+      has_partitioned_slice = true;
+    }
+  }
+  if (!has_unpartitioned_slice || !has_partitioned_slice) {
+    return std::nullopt;
+  }
+
+  PartitionedHlo::ReshardCache::PreSliceKey pre_slice_key{
+      std::vector<int64_t>(rank, 0),
+      std::vector<int64_t>(
+          resharded_operand.hlo()->shape().dimensions().begin(),
+          resharded_operand.hlo()->shape().dimensions().end()),
+      std::vector<int64_t>(rank, 1)};
+  std::vector<int64_t> rem_starts(slice_starts.begin(), slice_starts.end());
+  std::vector<int64_t> rem_limits(slice_limits.begin(), slice_limits.end());
+  std::vector<int64_t> rem_strides(slice_strides.begin(), slice_strides.end());
+  Shape pre_base_shape = resharded_operand.base_shape();
+  Shape pre_shard_shape = resharded_operand.hlo()->shape();
+  for (int64_t d = 0; d < rank; ++d) {
+    if (sharding.dimension(d) != 1) {
+      continue;
+    }
+    pre_slice_key.starts[d] = slice_starts[d];
+    pre_slice_key.limits[d] = slice_limits[d];
+    pre_slice_key.strides[d] = slice_strides[d];
+    pre_base_shape.set_dimensions(d, shape.dimensions(d));
+    pre_shard_shape.set_dimensions(d, shape.dimensions(d));
+    rem_starts[d] = 0;
+    rem_limits[d] = shape.dimensions(d);
+    rem_strides[d] = 1;
+  }
+
+  HloInstruction*& pre_sliced =
+      resharded_operand.state()
+          .reshard_cache->per_hlo_cache[resharded_operand.hlo()]
+          .pre_slice_cache[pre_slice_key];
+  if (pre_sliced == nullptr) {
+    pre_sliced = b->AddInstruction(HloInstruction::CreateSlice(
+        pre_shard_shape, resharded_operand.hlo(), pre_slice_key.starts,
+        pre_slice_key.limits, pre_slice_key.strides));
+    pre_sliced->set_sharding(sharding);
+  }
+  return PreSlicedOperand{PartitionedHlo(pre_sliced, std::move(pre_base_shape),
+                                         resharded_operand.state()),
+                          std::move(rem_starts), std::move(rem_limits),
+                          std::move(rem_strides)};
+}
+
+}  // namespace
+
 absl::StatusOr<std::optional<PartitionedHlo>> HandleSliceHelper(
     const Shape& shape, absl::Span<const int64_t> slice_starts,
     absl::Span<const int64_t> slice_limits,
@@ -3389,9 +3510,20 @@ absl::StatusOr<std::optional<PartitionedHlo>> HandleSliceHelper(
     return std::nullopt;
   }
 
+  PartitionedHlo resharded_operand = poperand.Reshard(sharding);
+  std::optional<PreSlicedOperand> pre_sliced = MaybePreSliceUnpartitionedDims(
+      shape, slice_starts, slice_limits, slice_strides, sharding,
+      resharded_operand, b);
+  if (pre_sliced.has_value()) {
+    resharded_operand = std::move(pre_sliced->operand);
+    slice_starts = pre_sliced->starts;
+    slice_limits = pre_sliced->limits;
+    slice_strides = pre_sliced->strides;
+  }
+
   auto reshard_operand =
       ReshardDataForSlicing(slice_strides, slice_starts, slice_limits,
-                            poperand.Reshard(sharding), sharding, b);
+                            resharded_operand, sharding, b);
   if (!reshard_operand.has_value()) {
     return std::nullopt;
   }
@@ -3402,7 +3534,12 @@ absl::StatusOr<std::optional<PartitionedHlo>> HandleSliceHelper(
   final_operand->set_sharding(sharding);
 
   CHECK_NE(reshard_operand->sharded_input, nullptr);
-  if (final_operand != reshard_operand->sharded_input) {
+  // When pre-slicing ran and windowed resharding produced a new instruction
+  // (not `pre_sliced` itself), it is only cached under `(pre_sliced,
+  // rem_window)` for this exact `shape`, so it cannot collide in reshard_cache
+  // with a different base shape.
+  if (final_operand != reshard_operand->sharded_input ||
+      (pre_sliced.has_value() && final_operand != resharded_operand.hlo())) {
     return PartitionedHlo(final_operand, shape, poperand.state())
         .Reshard(result_sharding);
   }
@@ -5395,30 +5532,214 @@ absl::Status SpmdPartitioningVisitor::HandleDUSSinglePartitionUpdate(
   return absl::OkStatus();
 };
 
+namespace {
+
+// Returns true if `node` is a side-effect-free elementwise op (excluding copy)
+// with at least one operand.
+bool IsExpandableElementwise(const HloInstruction* node) {
+  return HloInstruction::IsOpElementwise(node->opcode()) &&
+         node->IsElementwise() && node->operand_count() > 0 &&
+         node->opcode() != HloOpcode::kCopy && !node->HasSideEffect();
+}
+
+// Returns true if `node` is a static-shape, shape-preserving unary elementwise
+// op without control dependencies that can be pushed through a concatenate.
+bool IsDistributableUnary(const HloInstruction* node) {
+  return IsExpandableElementwise(node) && node->operand_count() == 1 &&
+         ShapeUtil::Compatible(node->operand(0)->shape(), node->shape()) &&
+         !node->shape().is_dynamic() && node->control_predecessors().empty() &&
+         node->control_successors().empty();
+}
+
+// Applies `pending_unaries` (stored outermost first) to `value` in
+// innermost-first order, returning the resulting instruction.
+HloInstruction* ApplyPendingUnaries(
+    HloInstruction* value,
+    absl::Span<const HloInstruction* const> pending_unaries,
+    SpmdBuilder* builder) {
+  for (auto it = pending_unaries.rbegin(); it != pending_unaries.rend(); ++it) {
+    value = builder->AddInstruction(
+        (*it)->CloneWithNewOperands(value->shape(), {value}));
+    value->clear_sharding();
+  }
+  return value;
+}
+
+// Returns true if `node` is a single-use identity op (copy or single-operand
+// concatenate) that can be peeled iteratively without changing values or shape.
+bool IsSingleUsePassThrough(const HloInstruction* node) {
+  return node->user_count() == 1 &&
+         (node->opcode() == HloOpcode::kCopy ||
+          (node->opcode() == HloOpcode::kConcatenate &&
+           node->operand_count() == 1));
+}
+
+// Returns true if `node` is a single-use, non-empty, multi-operand concatenate
+// with distinct operands that can have pending unary ops distributed across it.
+bool IsUnarySplittableConcatenate(const HloInstruction* node) {
+  return node->opcode() == HloOpcode::kConcatenate && node->user_count() == 1 &&
+         !ShapeUtil::IsZeroElementArray(node->shape()) &&
+         node->operand_count() >= 2 &&
+         node->operand_count() == node->unique_operands().size();
+}
+
+// Counts total unary-op clones across all leaf updates that distributing
+// `pending_unary_count` unaries through `root` (and nested single-use
+// concatenates, copies, unary-over-concat chains, or DUSes) would produce.
+// Stops early and returns `max_unaries + 1` once `max_unaries` is exceeded.
+size_t CountDistributedUnaryOps(const HloInstruction* root,
+                                size_t pending_unary_count,
+                                size_t max_unaries) {
+  if (pending_unary_count == 0) {
+    return 0;
+  }
+  if (pending_unary_count > max_unaries) {
+    return max_unaries + 1;
+  }
+  // `total` tracks the minimum total unary clones committed across all
+  // processed leaves plus every entry currently queued on `worklist`.
+  size_t total = pending_unary_count;
+  std::vector<std::pair<const HloInstruction*, size_t>> worklist;
+  worklist.emplace_back(root, pending_unary_count);
+  while (!worklist.empty()) {
+    auto [node, pending] = worklist.back();
+    worklist.pop_back();
+    if (ShapeUtil::IsZeroElementArray(node->shape())) {
+      continue;
+    }
+    while (IsSingleUsePassThrough(node)) {
+      node = node->operand(0);
+    }
+    if (IsUnarySplittableConcatenate(node)) {
+      const size_t num_operands = node->operand_count();
+      if (num_operands - 1 > (max_unaries - total) / pending) {
+        return max_unaries + 1;
+      }
+      total += (num_operands - 1) * pending;
+      for (const HloInstruction* operand : node->operands()) {
+        worklist.emplace_back(operand, pending);
+      }
+      continue;
+    }
+    if (node->opcode() == HloOpcode::kDynamicUpdateSlice &&
+        node->user_count() == 1) {
+      if (pending > max_unaries - total) {
+        return max_unaries + 1;
+      }
+      total += pending;
+      worklist.emplace_back(node->operand(0), pending);
+      worklist.emplace_back(node->operand(1), pending);
+      continue;
+    }
+    // Walk up to `max_unaries` (the same per-chain cap used by
+    // ProcessUpdatePiece), not just the remaining sibling budget, so an inner
+    // unary-over-concat chain is never undercounted as a single leaf.
+    size_t extra_unaries = 0;
+    const HloInstruction* cur = node;
+    while (cur->user_count() == 1 && pending + extra_unaries <= max_unaries) {
+      if (IsSingleUsePassThrough(cur)) {
+        cur = cur->operand(0);
+      } else if (IsDistributableUnary(cur)) {
+        ++extra_unaries;
+        cur = cur->operand(0);
+      } else {
+        break;
+      }
+    }
+    if (extra_unaries > 0 && pending + extra_unaries <= max_unaries &&
+        IsUnarySplittableConcatenate(cur)) {
+      const size_t new_pending = pending + extra_unaries;
+      const size_t num_operands = cur->operand_count();
+      const size_t base_without_node = total - pending;
+      if (num_operands > (max_unaries - base_without_node) / new_pending) {
+        return max_unaries + 1;
+      }
+      total = base_without_node + num_operands * new_pending;
+      for (const HloInstruction* operand : cur->operands()) {
+        worklist.emplace_back(operand, new_pending);
+      }
+      continue;
+    }
+  }
+  return total;
+}
+
+// Estimates the per-active-shard element count of `piece_shape` placed at
+// `piece_dus_starts` in a tensor of `target_shape` with `sharding`.
+int64_t PieceActiveShardElements(const Shape& piece_shape,
+                                 absl::Span<const int64_t> piece_dus_starts,
+                                 const Shape& target_shape,
+                                 const HloSharding& sharding) {
+  const Shape target_shard_shape = MakePartitionedShape(target_shape, sharding);
+  int64_t elements = 1;
+  for (int64_t d = 0; d < piece_shape.dimensions().size(); ++d) {
+    const int64_t size = piece_shape.dimensions(d);
+    const int64_t num_shards = ShardCountAtDim(sharding, d);
+    if (num_shards <= 1) {
+      elements *= size;
+      continue;
+    }
+    const int64_t shard_size = target_shard_shape.dimensions(d);
+    const int64_t start = piece_dus_starts[d];
+    if (size < target_shape.dimensions(d) &&
+        SingleCoveringShardIndex(start, start + size, shard_size).has_value()) {
+      elements *= size;
+    } else {
+      elements *= CeilOfRatio(size, num_shards);
+    }
+  }
+  return elements;
+}
+
+// Returns true if evaluating `pending_unaries` on `local_value_shape` would
+// operate on more than `kMaxUnaryElementCountFactor` times the element count of
+// the update piece's active shard.
+bool ExceedsPendingUnaryElementLimit(
+    const Shape& local_value_shape, const Shape& piece_shape,
+    absl::Span<const int64_t> piece_dus_starts, const Shape& target_shape,
+    const HloSharding& sharding,
+    absl::Span<const HloInstruction* const> pending_unaries) {
+  if (pending_unaries.empty()) {
+    return false;
+  }
+  return ShapeUtil::ElementsIn(local_value_shape) >
+         kMaxUnaryElementCountFactor *
+             PieceActiveShardElements(piece_shape, piece_dus_starts,
+                                      target_shape, sharding);
+}
+
+}  // namespace
+
 absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
     HloInstruction* hlo, const HloInstruction* input_tensor,
     const HloInstruction* piece_update_tensor,
     std::vector<int64_t> piece_dus_starts, HloInstruction* current_input,
-    const Shape* region_shape) {
+    const Shape* region_shape,
+    absl::Span<const HloInstruction* const> pending_unaries) {
   auto add_hlo = [&](std::unique_ptr<HloInstruction> to_add) {
     return b_.AddInstruction(std::move(to_add));
   };
   const Shape& target_shape =
       region_shape != nullptr ? *region_shape : hlo->shape();
 
-  if (piece_update_tensor->opcode() == HloOpcode::kCopy &&
-      piece_update_tensor->user_count() == 1) {
-    return ProcessUpdatePiece(hlo, input_tensor,
-                              piece_update_tensor->operand(0), piece_dus_starts,
-                              current_input, region_shape);
+  if (ShapeUtil::IsZeroElementArray(piece_update_tensor->shape())) {
+    return current_input;
   }
 
-  if (piece_update_tensor->opcode() == HloOpcode::kConcatenate &&
-      piece_update_tensor->user_count() == 1) {
+  while (IsSingleUsePassThrough(piece_update_tensor)) {
+    piece_update_tensor = piece_update_tensor->operand(0);
+  }
+
+  if (pending_unaries.empty()
+          ? (piece_update_tensor->opcode() == HloOpcode::kConcatenate &&
+             piece_update_tensor->user_count() == 1 &&
+             piece_update_tensor->operand_count() >= 2)
+          : IsUnarySplittableConcatenate(piece_update_tensor)) {
     int64_t concat_dim = piece_update_tensor->concatenate_dimension();
 
     for (const HloInstruction* operand : piece_update_tensor->operands()) {
-      if (region_shape == nullptr && operand->opcode() == HloOpcode::kSlice &&
+      if (pending_unaries.empty() && region_shape == nullptr &&
+          operand->opcode() == HloOpcode::kSlice &&
           operand->operand(0) == input_tensor) {
         bool is_self_update = true;
         for (int64_t i = 0; i < hlo->shape().dimensions().size(); ++i) {
@@ -5438,7 +5759,7 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
       ABSL_ASSIGN_OR_RETURN(
           current_input,
           ProcessUpdatePiece(hlo, input_tensor, operand, piece_dus_starts,
-                             current_input, region_shape));
+                             current_input, region_shape, pending_unaries));
       piece_dus_starts[concat_dim] += operand->shape().dimensions(concat_dim);
     }
     return current_input;
@@ -5495,15 +5816,15 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
     if (is_narrow && can_unpack) {
       if (overwrites_base) {
         return ProcessUpdatePiece(hlo, input_tensor, update, piece_dus_starts,
-                                  current_input, region_shape);
+                                  current_input, region_shape, pending_unaries);
       }
       ABSL_ASSIGN_OR_RETURN(
           current_input,
           ProcessUpdatePiece(hlo, input_tensor, base, piece_dus_starts,
-                             current_input, region_shape));
+                             current_input, region_shape, pending_unaries));
       if (!has_dynamic_start) {
         return ProcessUpdatePiece(hlo, input_tensor, update, update_starts,
-                                  current_input, region_shape);
+                                  current_input, region_shape, pending_unaries);
       }
       const PrimitiveType raw_index_type =
           piece_update_tensor->operand(2)->shape().element_type();
@@ -5546,29 +5867,99 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
       HloInstruction* sub_region = add_hlo(HloInstruction::CreateDynamicSlice(
           shard_sub_region_shape, current_input, sub_region_starts,
           shard_sub_region_shape.dimensions()));
-      ABSL_ASSIGN_OR_RETURN(sub_region, ProcessUpdatePiece(hlo, input_tensor, update,
-                                                      update_starts, sub_region,
-                                                      &sub_region_shape));
+      ABSL_ASSIGN_OR_RETURN(
+          sub_region,
+          ProcessUpdatePiece(hlo, input_tensor, update, update_starts,
+                             sub_region, &sub_region_shape, pending_unaries));
       return add_hlo(HloInstruction::CreateDynamicUpdateSlice(
           current_input->shape(), current_input, sub_region,
           sub_region_starts));
     }
   }
 
-  PaddingConfig padding_config;
-  for (int64_t input_tensor_dim = 0;
-       input_tensor_dim < target_shape.dimensions().size();
-       ++input_tensor_dim) {
-    auto padding_dim = padding_config.add_dimensions();
-    padding_dim->set_interior_padding(0);
+  auto zeroElemOp = add_hlo(HloInstruction::CreateConstant(
+      LiteralUtil::Zero(hlo->shape().element_type())));
 
-    int64_t start_index = piece_dus_starts[input_tensor_dim];
-    int64_t end_index =
-        start_index + piece_update_tensor->shape().dimensions(input_tensor_dim);
-    int64_t padding_high =
-        target_shape.dimensions(input_tensor_dim) - end_index;
-    padding_dim->set_edge_padding_low(start_index);
-    padding_dim->set_edge_padding_high(padding_high);
+  // Extracting the operand from the input relies on absolute positions.
+  HloInstruction* newOperand = nullptr;
+  if (region_shape == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(newOperand, ProcessUpdatePieceExtractOperand(
+                                     hlo, input_tensor, piece_update_tensor,
+                                     piece_dus_starts, current_input,
+                                     zeroElemOp, pending_unaries));
+  }
+  if (!newOperand) {
+    ABSL_ASSIGN_OR_RETURN(newOperand,
+                     TryLocalizeNarrowBoundaryUpdate(
+                         hlo, piece_update_tensor, piece_dus_starts,
+                         target_shape, zeroElemOp, pending_unaries));
+  }
+
+  if (!newOperand) {
+    // Distribute a single-use chain of elementwise unary ops (and copies) over
+    // a single-use concatenate when leaving it intact would require a reshard
+    // or a concatenate along a partitioned dimension.
+    std::vector<const HloInstruction*> unaries(pending_unaries.begin(),
+                                               pending_unaries.end());
+    const HloInstruction* cur = piece_update_tensor;
+    bool has_sharding_mismatch = false;
+    while (cur->user_count() == 1 && unaries.size() <= kMaxDistributedUnaries) {
+      has_sharding_mismatch |=
+          !cur->has_sharding() || cur->sharding() != hlo->sharding();
+      if (IsSingleUsePassThrough(cur)) {
+        cur = cur->operand(0);
+      } else if (IsDistributableUnary(cur)) {
+        unaries.push_back(cur);
+        cur = cur->operand(0);
+      } else {
+        break;
+      }
+    }
+    if (unaries.size() > pending_unaries.size() &&
+        unaries.size() <= kMaxDistributedUnaries &&
+        IsUnarySplittableConcatenate(cur) &&
+        CountDistributedUnaryOps(cur, unaries.size(), kMaxDistributedUnaries) <=
+            kMaxDistributedUnaries) {
+      has_sharding_mismatch |=
+          !cur->has_sharding() || cur->sharding() != hlo->sharding();
+      if (ShardCountAtDim(hlo->sharding(), cur->concatenate_dimension()) > 1 ||
+          has_sharding_mismatch) {
+        return ProcessUpdatePiece(hlo, input_tensor, cur,
+                                  std::move(piece_dus_starts), current_input,
+                                  region_shape, unaries);
+      }
+    }
+  }
+
+  if (!newOperand) {
+    PaddingConfig padding_config;
+    for (int64_t input_tensor_dim = 0;
+         input_tensor_dim < target_shape.dimensions().size();
+         ++input_tensor_dim) {
+      auto padding_dim = padding_config.add_dimensions();
+      padding_dim->set_interior_padding(0);
+
+      int64_t start_index = piece_dus_starts[input_tensor_dim];
+      int64_t end_index = start_index + piece_update_tensor->shape().dimensions(
+                                            input_tensor_dim);
+      int64_t padding_high =
+          target_shape.dimensions(input_tensor_dim) - end_index;
+      padding_dim->set_edge_padding_low(start_index);
+      padding_dim->set_edge_padding_high(padding_high);
+    }
+
+    PartitionedHlo update_phlo = GetPartitionedHlo(piece_update_tensor);
+    if (!pending_unaries.empty()) {
+      update_phlo = update_phlo.CloneWithNewHlo(
+          ApplyPendingUnaries(update_phlo.hlo(), pending_unaries, &b_));
+    }
+    newOperand = PadHelper(*this, update_phlo, zeroElemOp, padding_config,
+                           target_shape, hlo->sharding());
+    if (!newOperand) {
+      newOperand = add_hlo(HloInstruction::CreatePad(
+          target_shape, update_phlo.hlo(), zeroElemOp, padding_config));
+      newOperand->set_sharding(hlo->sharding());
+    }
   }
 
   // Build the predicate mask (true outside the update box, false inside)
@@ -5634,36 +6025,6 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
   if (maskOp == nullptr) {
     maskOp = add_hlo(HloInstruction::CreateBroadcast(
         shard_pred_shape, CreateZero(Shape(PRED, {}), &b_), {}));
-  }
-
-  auto zeroElemOp = add_hlo(HloInstruction::CreateConstant(
-      LiteralUtil::Zero(hlo->shape().element_type())));
-
-  // Extracting the operand from the input relies on absolute positions.
-  HloInstruction* newOperand = nullptr;
-  if (region_shape == nullptr) {
-    ABSL_ASSIGN_OR_RETURN(newOperand,
-                     ProcessUpdatePieceExtractOperand(
-                         hlo, input_tensor, piece_update_tensor,
-                         piece_dus_starts, current_input, zeroElemOp));
-  }
-  if (!newOperand) {
-    ABSL_ASSIGN_OR_RETURN(newOperand, TryLocalizeNarrowBoundaryUpdate(
-                                     hlo, piece_update_tensor, piece_dus_starts,
-                                     target_shape, zeroElemOp));
-  }
-
-  if (!newOperand) {
-    newOperand =
-        PadHelper(*this, GetPartitionedHlo(piece_update_tensor), zeroElemOp,
-                  padding_config, target_shape, hlo->sharding());
-  }
-
-  if (!newOperand) {
-    newOperand = add_hlo(HloInstruction::CreatePad(
-        target_shape, GetPartitionedHlo(piece_update_tensor).hlo(), zeroElemOp,
-        padding_config));
-    newOperand->set_sharding(hlo->sharding());
   }
 
   auto result = add_hlo(
@@ -5822,14 +6183,6 @@ bool SpmdPartitioningVisitor::IsSliceExpansionCommunicationFree(
 
 namespace {
 
-bool IsExpandableElementwise(const HloInstruction* node) {
-  return node->IsElementwise() && node->operand_count() > 0 &&
-         node->opcode() != HloOpcode::kCopy &&
-         node->opcode() != HloOpcode::kRng &&
-         node->opcode() != HloOpcode::kRngBitGenerator &&
-         !node->HasSideEffect();
-}
-
 // The ops reachable from `node` through elementwise ops and copies; what
 // they read from (slices, broadcasts, constants) is left out as leaves.
 void CollectElementwiseChain(
@@ -5875,7 +6228,8 @@ SpmdPartitioningVisitor::ExpandElementwiseUpdate(
                update->operand(0)->shape().dimensions().empty()) {
       // A scalar broadcast, of whatever element type the chain uses here.
       expanded = b_.AddInstruction(HloInstruction::CreateBroadcast(
-          leaf_shard_shape, GetPartitionedHlo(update->operand(0)).hlo(), {}));
+          leaf_shard_shape,
+          GetPartitionedHlo(update->operand(0)).Replicate().hlo(), {}));
       expanded->set_sharding(hlo->sharding());
     } else if (update->shape().element_type() != hlo->shape().element_type()) {
       // The single-piece paths below build at the target's element type.
@@ -5966,6 +6320,232 @@ absl::StatusOr<PartitionedHlo> SliceUpdatePieceSource(
   return *final_operand;
 }
 
+// Slices `replacement` when `needs_slice` is true and applies
+// `pending_unaries`, returning nullopt if evaluating `pending_unaries` would
+// exceed the active-shard element-count limit.
+absl::StatusOr<std::optional<PartitionedHlo>> SliceSourceAndApplyPendingUnaries(
+    const HloInstruction* hlo, const HloInstruction* piece_update_tensor,
+    absl::Span<const int64_t> piece_dus_starts, const SliceDesc& slice_desc,
+    PartitionedHlo replacement, bool needs_slice,
+    absl::Span<const int64_t> new_slice_starts,
+    absl::Span<const int64_t> new_slice_limits,
+    absl::Span<const int64_t> new_slice_strides,
+    absl::Span<const HloInstruction* const> pending_unaries,
+    SpmdBuilder* builder) {
+  if (!pending_unaries.empty()) {
+    Shape unary_shape = replacement.hlo()->shape();
+    if (needs_slice) {
+      ABSL_ASSIGN_OR_RETURN(Shape sliced_base,
+                       ShapeInference::InferSliceShape(
+                           slice_desc.source->shape(), new_slice_starts,
+                           new_slice_limits, new_slice_strides));
+      unary_shape = MakePartitionedShape(sliced_base, slice_desc.sharding);
+    }
+    if (ExceedsPendingUnaryElementLimit(
+            unary_shape, piece_update_tensor->shape(), piece_dus_starts,
+            hlo->shape(), hlo->sharding(), pending_unaries)) {
+      return std::nullopt;
+    }
+  }
+  if (needs_slice) {
+    ABSL_ASSIGN_OR_RETURN(replacement,
+                     SliceUpdatePieceSource(slice_desc.source->shape(),
+                                            slice_desc.source->sharding(),
+                                            slice_desc.sharding, replacement,
+                                            new_slice_starts, new_slice_limits,
+                                            new_slice_strides, builder));
+  }
+  if (!pending_unaries.empty()) {
+    replacement = replacement.CloneWithNewHlo(
+        ApplyPendingUnaries(replacement.hlo(), pending_unaries, builder));
+  }
+  return replacement;
+}
+
+// Builds a slice update locally without communication when `replacement` and
+// `hlo` share the same sharding and every partitioned dimension is aligned or
+// stays within one matching shard, applying `pending_unaries` before padding.
+// Returns nullptr if communication is needed or if `pending_unaries` would
+// exceed the active-shard element-count limit.
+absl::StatusOr<HloInstruction*> TryExtractCommunicationFreeSliceOperand(
+    const HloInstruction* hlo, const HloInstruction* piece_update_tensor,
+    absl::Span<const int64_t> piece_dus_starts, const SliceDesc& slice_desc,
+    absl::Span<const int64_t> reverse_dims, const PartitionedHlo& replacement,
+    absl::Span<const int64_t> new_slice_starts,
+    absl::Span<const int64_t> new_slice_limits,
+    absl::Span<const int64_t> new_slice_strides,
+    const PaddingConfig& padding_config, bool needs_pad,
+    HloInstruction* zero_elem_op,
+    absl::Span<const HloInstruction* const> pending_unaries,
+    SpmdBuilder* builder) {
+  if (replacement.sharding() != hlo->sharding()) {
+    return nullptr;
+  }
+  const int64_t rank = hlo->shape().dimensions().size();
+  std::vector<int64_t> local_slice_starts(new_slice_starts.begin(),
+                                          new_slice_starts.end());
+  std::vector<int64_t> local_slice_limits(new_slice_limits.begin(),
+                                          new_slice_limits.end());
+  PaddingConfig local_padding_config = padding_config;
+
+  for (int64_t i = 0; i < rank; ++i) {
+    if (ShardCountAtDim(hlo->sharding(), i) > 1) {
+      // Use the current piece start offset rather than the outer DUS index so
+      // concatenate sub-pieces and full-size dims reflect actual placement.
+      const int64_t dus_start = piece_dus_starts[i];
+      int64_t slice_start = slice_desc.starts[i];
+      if (absl::c_linear_search(reverse_dims, i)) {
+        slice_start =
+            slice_desc.source->shape().dimensions(i) - slice_desc.limits[i];
+      }
+      const int64_t slice_size = piece_update_tensor->shape().dimensions(i);
+      const bool perfectly_aligned =
+          (slice_start == dus_start) && (slice_desc.source->shape().dimensions(
+                                             i) == hlo->shape().dimensions(i));
+      const int64_t operand_shard_size =
+          MakePartitionedShape(slice_desc.source->shape(), hlo->sharding())
+              .dimensions(i);
+      const int64_t input_shard_size =
+          MakePartitionedShape(hlo->shape(), hlo->sharding()).dimensions(i);
+
+      bool single_matching_shard = false;
+      int64_t local_slice_start = 0;
+      int64_t local_slice_limit = operand_shard_size;
+      int64_t local_pad_low = 0;
+      int64_t local_pad_high = 0;
+      if (!perfectly_aligned || !pending_unaries.empty()) {
+        std::optional<int64_t> source_shard = SingleCoveringShardIndex(
+            slice_start, slice_start + slice_size, operand_shard_size);
+        std::optional<int64_t> input_shard = SingleCoveringShardIndex(
+            dus_start, dus_start + slice_size, input_shard_size);
+        if (source_shard.has_value() && source_shard == input_shard) {
+          single_matching_shard = true;
+          local_slice_start = slice_start % operand_shard_size;
+          local_slice_limit = local_slice_start + slice_size;
+          local_pad_low = dus_start % input_shard_size;
+          local_pad_high = input_shard_size - (local_pad_low + slice_size);
+        }
+      }
+
+      if (single_matching_shard) {
+        local_slice_starts[i] = local_slice_start;
+        local_slice_limits[i] = local_slice_limit;
+        auto* dims = local_padding_config.mutable_dimensions(i);
+        dims->set_edge_padding_low(local_pad_low);
+        dims->set_edge_padding_high(local_pad_high);
+        dims->set_interior_padding(0);
+      } else if (perfectly_aligned) {
+        local_slice_starts[i] = 0;
+        local_slice_limits[i] = operand_shard_size;
+        auto* dims = local_padding_config.mutable_dimensions(i);
+        dims->set_edge_padding_low(0);
+        dims->set_edge_padding_high(0);
+        dims->set_interior_padding(0);
+      } else {
+        return nullptr;
+      }
+    } else if (!pending_unaries.empty()) {
+      const int64_t dus_start = piece_dus_starts[i];
+      int64_t slice_start = slice_desc.starts[i];
+      if (absl::c_linear_search(reverse_dims, i)) {
+        slice_start =
+            slice_desc.source->shape().dimensions(i) - slice_desc.limits[i];
+      }
+      const int64_t slice_size = piece_update_tensor->shape().dimensions(i);
+      local_slice_starts[i] = slice_start;
+      local_slice_limits[i] = slice_start + slice_size;
+      auto* dims = local_padding_config.mutable_dimensions(i);
+      dims->set_edge_padding_low(dus_start);
+      dims->set_edge_padding_high(hlo->shape().dimensions(i) -
+                                  (dus_start + slice_size));
+      dims->set_interior_padding(0);
+    }
+  }
+
+  if (!pending_unaries.empty()) {
+    Shape local_unary_shape = replacement.hlo()->shape();
+    for (int64_t i = 0; i < rank; ++i) {
+      local_unary_shape.set_dimensions(
+          i, local_slice_limits[i] - local_slice_starts[i]);
+    }
+    if (ExceedsPendingUnaryElementLimit(
+            local_unary_shape, piece_update_tensor->shape(), piece_dus_starts,
+            hlo->shape(), hlo->sharding(), pending_unaries)) {
+      return nullptr;
+    }
+  }
+
+  HloInstruction* new_operand = replacement.hlo();
+  bool local_needs_slice = false;
+  for (int64_t i = 0; i < rank; ++i) {
+    if (local_slice_starts[i] > 0 ||
+        local_slice_limits[i] < new_operand->shape().dimensions(i)) {
+      local_needs_slice = true;
+      break;
+    }
+  }
+  if (local_needs_slice) {
+    ABSL_ASSIGN_OR_RETURN(Shape local_shape,
+                     ShapeInference::InferSliceShape(
+                         new_operand->shape(), local_slice_starts,
+                         local_slice_limits, new_slice_strides));
+    new_operand = builder->AddInstruction(HloInstruction::CreateSlice(
+        local_shape, new_operand, local_slice_starts, local_slice_limits,
+        new_slice_strides));
+  }
+
+  new_operand = ApplyPendingUnaries(new_operand, pending_unaries, builder);
+
+  bool local_needs_pad = false;
+  for (int64_t i = 0; i < rank; ++i) {
+    if (local_padding_config.dimensions(i).edge_padding_low() > 0 ||
+        local_padding_config.dimensions(i).edge_padding_high() > 0) {
+      local_needs_pad = true;
+      break;
+    }
+  }
+  if (local_needs_pad || needs_pad) {
+    new_operand = builder->AddInstruction(HloInstruction::CreatePad(
+        MakePartitionedShape(hlo->shape(), hlo->sharding()), new_operand,
+        zero_elem_op, local_padding_config));
+  }
+  return new_operand;
+}
+
+// If reshaping `from` into `to` only moves size-1 dimensions, returns the
+// dimension of `from` that each dimension of `to` is, as a transpose would.
+std::optional<std::vector<int64_t>> ReshapeAsTranspose(const Shape& from,
+                                                       const Shape& to) {
+  const int64_t rank = to.dimensions().size();
+  if (from.is_dynamic() || to.is_dynamic() ||
+      from.dimensions().size() != rank) {
+    return std::nullopt;
+  }
+  std::vector<int64_t> unit_dims;
+  std::vector<int64_t> other_dims;
+  for (int64_t d = 0; d < rank; ++d) {
+    (from.dimensions(d) == 1 ? unit_dims : other_dims).push_back(d);
+  }
+  std::vector<int64_t> permutation(rank);
+  auto next_unit_dim = unit_dims.begin();
+  auto next_other_dim = other_dims.begin();
+  for (int64_t d = 0; d < rank; ++d) {
+    if (to.dimensions(d) == 1) {
+      if (next_unit_dim == unit_dims.end()) {
+        return std::nullopt;
+      }
+      permutation[d] = *next_unit_dim++;
+    } else {
+      if (next_other_dim == other_dims.end() ||
+          from.dimensions(*next_other_dim) != to.dimensions(d)) {
+        return std::nullopt;
+      }
+      permutation[d] = *next_other_dim++;
+    }
+  }
+  return permutation;
+}
+
 // Builds the ops that compute a narrow dynamic-update-slice update on the
 // shards that the update is written to. The update is narrow along
 // `narrow_dims`: along each of them it lies within one shard of the target,
@@ -5997,7 +6577,8 @@ class NarrowBoundaryLocalizer {
       return it->second;
     }
     const Shape& shape = node->shape();
-    if (!shape.IsArray() || ShapeUtil::IsZeroElementArray(shape) ||
+    if (!shape.IsArray() || shape.is_dynamic() ||
+        ShapeUtil::IsZeroElementArray(shape) ||
         shape.dimensions().size() != target_shard_shape_.dimensions().size()) {
       return nullptr;
     }
@@ -6008,7 +6589,7 @@ class NarrowBoundaryLocalizer {
         return nullptr;
       }
     }
-    if (++num_visited_ > kMaxVisited) {
+    if (++num_visited_ > kNarrowBoundaryMaxVisited) {
       return nullptr;
     }
     const Shape local_shape = MakePartitionedShape(shape, local_sharding_);
@@ -6018,6 +6599,38 @@ class NarrowBoundaryLocalizer {
       return nullptr;
     }
     memo_[node] = local;
+    return local;
+  }
+
+  // Returns the local shard of `node` extended by `padding` along the
+  // partitioned dimensions, or nullptr if it cannot be built. The extension
+  // holds what surrounds `node` in the arrays it is a window of, and zeros
+  // beyond them, so that the window does not have to be cut out of their
+  // shards.
+  absl::StatusOr<HloInstruction*> LocalizeWithSurroundings(
+      const HloInstruction* node, const PaddingConfig& padding) {
+    const Shape& shape = node->shape();
+    if (!shape.IsArray() || shape.is_dynamic() ||
+        ShapeUtil::IsZeroElementArray(shape) ||
+        shape.dimensions().size() != target_shard_shape_.dimensions().size()) {
+      return nullptr;
+    }
+    View view = WholeView(shape);
+    Shape padded_shape = shape;
+    for (int64_t d = 0; d < view.dims.size(); ++d) {
+      if (IsPartitioned(d)) {
+        view.starts[d] -= padding.dimensions(d).edge_padding_low();
+        view.limits[d] += padding.dimensions(d).edge_padding_high();
+        padded_shape.set_dimensions(d, view.limits[d] - view.starts[d]);
+      }
+    }
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * local, LocalizeView(node, view));
+    if (local == nullptr ||
+        !ShapeUtil::Compatible(
+            local->shape(),
+            MakePartitionedShape(padded_shape, local_sharding_))) {
+      return nullptr;
+    }
     return local;
   }
 
@@ -6058,8 +6671,9 @@ class NarrowBoundaryLocalizer {
     }
     if (pads_partitioned) {
       local = PadHelper(visitor_, AsPartitioned(local, full_shape), pad_value,
-                        partitioned_padding, partitioned_padded_shape,
-                        local_sharding_);
+                        partitioned_padding,
+                        TiledShapeForHalo(partitioned_padded_shape),
+                        target_sharding_);
       if (local == nullptr) {
         return nullptr;
       }
@@ -6069,6 +6683,7 @@ class NarrowBoundaryLocalizer {
           Shape padded_shape,
           ShapeInference::InferPadShape(local->shape(), pad_value->shape(),
                                         replicated_padding));
+      PreserveLayoutOrderAndElementSize(local->shape(), padded_shape);
       local = visitor_.builder()->AddInstruction(HloInstruction::CreatePad(
           padded_shape, local, pad_value, replicated_padding));
     }
@@ -6076,20 +6691,27 @@ class NarrowBoundaryLocalizer {
   }
 
  private:
-  // A shard at tile index `from` along `dim` that sends to the one at `to`.
-  struct ShardMove {
-    int64_t dim;
-    int64_t from;
-    int64_t to;
+  // A window of an array with its dimensions permuted and reversed: dimension
+  // `d` of the view is the range [starts[d], limits[d]) of dimension `dims[d]`
+  // of the array, read backwards where `reversed[d]`.
+  struct View {
+    std::vector<int64_t> dims;
+    std::vector<int64_t> starts;
+    std::vector<int64_t> limits;
+    std::vector<bool> reversed;
+
+    bool operator==(const View& other) const = default;
+
+    template <typename H>
+    friend H AbslHashValue(H h, const View& view) {
+      h = H::combine(std::move(h), view.dims, view.starts, view.limits,
+                     view.reversed.size());
+      for (bool r : view.reversed) {
+        h = H::combine(std::move(h), r);
+      }
+      return h;
+    }
   };
-
-  // Bounds the instructions emitted for an update that turns out not to be
-  // computed from ops that this handles.
-  static constexpr int kMaxVisited = 128;
-
-  bool IsNarrow(int64_t dim) const {
-    return absl::c_linear_search(narrow_dims_, dim);
-  }
 
   // Whether a local shard is one of several shards along `dim`.
   bool IsPartitioned(int64_t dim) const {
@@ -6101,135 +6723,499 @@ class NarrowBoundaryLocalizer {
         HloInstruction::CreateBroadcast(local_shape, scalar, {}));
   }
 
-  // Wraps `local`, the local shard of an array of `full_shape`. The copy
-  // carries the sharding, because `local` may also be the shard of an
-  // instruction under another sharding.
+  // Expands the narrow dimensions of `shape` by their shard counts in
+  // `target_sharding_` so that halo helpers can run under `target_sharding_`
+  // without communicating along the narrow dimensions. Using `target_sharding_`
+  // instead of `local_sharding_` keeps halo transfers within the active update
+  // shards even when `target_sharding_` has a non-monotonic device assignment
+  // whose replication groups `PartiallyReplicateTiledShardingOnDims` would
+  // sort.
+  Shape TiledShapeForHalo(const Shape& shape) const {
+    Shape tiled = shape;
+    for (int64_t dim : narrow_dims_) {
+      tiled.set_dimensions(
+          dim, shape.dimensions(dim) * ShardCountAtDim(target_sharding_, dim));
+    }
+    return tiled;
+  }
+
+  // Wraps `local` as a shard under `target_sharding_` with the narrow
+  // dimensions expanded by `TiledShapeForHalo`. The copy carries the sharding,
+  // because `local` may also be the shard of an instruction under another
+  // sharding.
   PartitionedHlo AsPartitioned(HloInstruction* local, const Shape& full_shape) {
     HloInstruction* copy = visitor_.builder()->AddInstruction(
         HloInstruction::CreateUnary(local->shape(), HloOpcode::kCopy, local));
-    copy->set_sharding(local_sharding_);
-    return PartitionedHlo(copy, full_shape, visitor_.MakePartitioningState());
+    copy->set_sharding(target_sharding_);
+    return PartitionedHlo(copy, TiledShapeForHalo(full_shape),
+                          visitor_.MakePartitioningState());
   }
 
-  // Sends `shard` between the shards of `moves`; the tile indices along the
-  // other dimensions stay the same.
-  HloInstruction* Permute(HloInstruction* shard,
-                          absl::Span<const ShardMove> moves) {
-    if (moves.empty()) {
-      return shard;
+  // Applies the local dimension permutation and reversal of `view` to `local`.
+  HloInstruction* TransposeAndReverseLocal(HloInstruction* local,
+                                           const View& view) {
+    SpmdBuilder* builder = visitor_.builder();
+    if (!absl::c_is_sorted(view.dims)) {
+      local = builder->AddInstruction(HloInstruction::CreateTranspose(
+          ShapeUtil::PermuteDimensions(view.dims, local->shape()), local,
+          view.dims));
     }
-    const HloSharding sharding =
-        target_sharding_.UseNamedShardingLeaf()
-            ? HloSharding::V3ToV2Sharding(target_sharding_.named_sharding())
-            : target_sharding_;
-    std::vector<std::pair<int64_t, int64_t>> source_target_pairs;
-    sharding.EachTile([&](absl::Span<const int64_t> indices, int64_t device) {
-      std::vector<int64_t> target(indices.begin(), indices.end());
-      for (const ShardMove& move : moves) {
-        if (indices[move.dim] != move.from) {
-          return;
-        }
-        target[move.dim] = move.to;
+    std::vector<int64_t> reversed_dims;
+    for (int64_t d = 0; d < view.reversed.size(); ++d) {
+      if (view.reversed[d]) {
+        reversed_dims.push_back(d);
       }
-      source_target_pairs.emplace_back(device,
-                                       sharding.tile_assignment()(target));
-    });
-    absl::c_sort(source_target_pairs);
-    return visitor_.collective_ops_creator().create_collective_permute(
-        visitor_.builder(), shard, source_target_pairs, visitor_.NewChannel());
+    }
+    if (!reversed_dims.empty()) {
+      local = builder->AddInstruction(
+          HloInstruction::CreateReverse(local->shape(), local, reversed_dims));
+    }
+    return local;
   }
 
-  // Returns the range [starts, limits) of `source` along the replicated
-  // dimensions, on the update shard; the partitioned dimensions are left
-  // whole. Along a narrow dimension the range has to lie within one shard of
-  // `source`, which sends it to the update shard.
-  absl::StatusOr<HloInstruction*> CutFromShards(
-      const HloInstruction* source, absl::Span<const int64_t> starts,
-      absl::Span<const int64_t> limits) {
-    const int64_t rank = starts.size();
+  // Preserves `source`'s minor-to-major order and element_size_in_bits on a
+  // same-rank, same-element-type derived shape such as a slice or pad.
+  static void PreserveLayoutOrderAndElementSize(const Shape& source,
+                                                Shape& target) {
+    if (!source.has_layout() || !target.has_layout()) {
+      return;
+    }
+    target.mutable_layout()->clear_minor_to_major();
+    for (int64_t dim : source.layout().minor_to_major()) {
+      target.mutable_layout()->add_minor_to_major(dim);
+    }
+    target.mutable_layout()->set_element_size_in_bits(
+        source.layout().element_size_in_bits());
+  }
+
+  static View WholeView(const Shape& shape) {
+    const int64_t rank = shape.dimensions().size();
+    View view;
+    view.dims.resize(rank);
+    std::iota(view.dims.begin(), view.dims.end(), 0);
+    view.starts.assign(rank, 0);
+    view.limits.assign(shape.dimensions().begin(), shape.dimensions().end());
+    view.reversed.assign(rank, false);
+    return view;
+  }
+
+  // Returns the local shard of `view` of `source`, which has to be partitioned
+  // like the target, or nullptr if it cannot be built. Along a dimension that
+  // the local shard holds unpartitioned, the range has to lie within one shard
+  // of `source`. Along a partitioned one, each shard of the view is cut out of
+  // the shard of `source` at the same tile index along the dimension that the
+  // view runs along, or at the reversed index if the view is reversed, and the
+  // range is then taken with a halo exchange. One collective-permute brings
+  // every cut to the device of its local shard. Where the view reaches beyond
+  // `source` along a partitioned dimension, it holds zeros.
+  //
+  // A transposed view may run along a mesh axis of `source` with another shard
+  // count than the axis its local shards lie along. Along one dimension a
+  // local shard may then be a whole number of shards of `source`, concatenated,
+  // or one of a whole number of equal parts of a shard, each of which takes a
+  // collective-permute.
+  absl::StatusOr<HloInstruction*> ExtractSourceView(
+      const HloInstruction* source, View view) {
+    if (source->shape().is_dynamic() || !source->has_sharding() ||
+        source->sharding() != target_sharding_) {
+      return nullptr;
+    }
+    const int64_t rank = view.dims.size();
+    PaddingConfig beyond_source = MakeNoPaddingConfig(rank);
+    bool reaches_beyond_source = false;
+    for (int64_t d = 0; d < rank; ++d) {
+      if (!IsPartitioned(d)) {
+        continue;
+      }
+      const int64_t before = std::max<int64_t>(0, -view.starts[d]);
+      const int64_t after = std::max<int64_t>(
+          0, view.limits[d] - source->shape().dimensions(view.dims[d]));
+      view.starts[d] += before;
+      view.limits[d] -= after;
+      beyond_source.mutable_dimensions(d)->set_edge_padding_low(
+          view.reversed[d] ? after : before);
+      beyond_source.mutable_dimensions(d)->set_edge_padding_high(
+          view.reversed[d] ? before : after);
+      reaches_beyond_source |= before > 0 || after > 0;
+    }
     const Shape shard_shape =
         MakePartitionedShape(source->shape(), target_sharding_);
     std::vector<int64_t> shard_starts(rank, 0);
     std::vector<int64_t> shard_limits(shard_shape.dimensions().begin(),
                                       shard_shape.dimensions().end());
-    std::vector<ShardMove> moves;
-    for (int64_t d = 0; d < rank; ++d) {
-      if (IsPartitioned(d)) {
-        continue;
-      }
-      shard_starts[d] = starts[d];
-      if (IsNarrow(d)) {
-        const int64_t shard_size = shard_shape.dimensions(d);
-        const int64_t shard = starts[d] / shard_size;
-        if ((limits[d] - 1) / shard_size != shard) {
-          return nullptr;
-        }
-        if (shard != update_shard_[d]) {
-          moves.push_back({d, shard, update_shard_[d]});
-        }
-        shard_starts[d] = starts[d] % shard_size;
-      }
-      shard_limits[d] = shard_starts[d] + limits[d] - starts[d];
-    }
-    HloInstruction* cut = visitor_.GetPartitionedHlo(source).hlo();
-    const std::vector<int64_t> strides(rank, 1);
-    ABSL_ASSIGN_OR_RETURN(Shape cut_shape,
-                     ShapeInference::InferSliceShape(cut->shape(), shard_starts,
-                                                     shard_limits, strides));
-    if (!ShapeUtil::Compatible(cut_shape, cut->shape())) {
-      cut = visitor_.builder()->AddInstruction(HloInstruction::CreateSlice(
-          cut_shape, cut, shard_starts, shard_limits, strides));
-    }
-    return Permute(cut, moves);
-  }
-
-  // Returns the local shard of the window [starts, limits) of `source`, which
-  // has to be partitioned like the target, or nullptr if it cannot be built.
-  // The window is cut out of the shard of `source` that holds it along the
-  // replicated dimensions, and taken with a halo exchange along the partitioned
-  // ones.
-  absl::StatusOr<HloInstruction*> ExtractSourceWindow(
-      const HloInstruction* source, absl::Span<const int64_t> starts,
-      absl::Span<const int64_t> limits) {
-    while (source->opcode() == HloOpcode::kCopy) {
-      source = source->operand(0);
-    }
-    if (!source->has_sharding() || source->sharding() != target_sharding_) {
-      return nullptr;
-    }
-    const int64_t rank = starts.size();
+    // Tile index of the single source shard along each dimension that the view
+    // holds unpartitioned.
+    std::vector<std::optional<int64_t>> single_source_shard(rank);
     std::vector<int64_t> halo_starts(rank, 0);
     std::vector<int64_t> halo_limits(rank, 0);
     Shape window_shape = source->shape();
     Shape pre_halo_shape = source->shape();
     bool needs_halo_slice = false;
+    // The dimension of the view along which the shards are regrouped, if any,
+    // and how: `shards_per_local` shards of `source` make one local shard, or
+    // one shard of `source` makes `locals_per_shard` local shards.
+    int64_t regrouped_dim = -1;
+    int64_t shards_per_local = 1;
+    int64_t locals_per_shard = 1;
     for (int64_t d = 0; d < rank; ++d) {
-      const int64_t size = limits[d] - starts[d];
-      if (size <= 0) {
+      const int64_t source_dim = view.dims[d];
+      const int64_t size = view.limits[d] - view.starts[d];
+      CHECK_GE(view.starts[d], 0);
+      CHECK_GT(size, 0);
+      CHECK_LE(view.limits[d], source->shape().dimensions(source_dim));
+      window_shape.set_dimensions(d, size);
+      const int64_t num_shards = ShardCountAtDim(target_sharding_, source_dim);
+      const int64_t shard_size = shard_shape.dimensions(source_dim);
+      if (IsPartitioned(d)) {
+        const int64_t num_local_shards = ShardCountAtDim(target_sharding_, d);
+        if (num_shards != num_local_shards) {
+          if (regrouped_dim >= 0 || num_shards <= 1) {
+            return nullptr;
+          }
+          if (num_shards % num_local_shards == 0 &&
+              num_shards / num_local_shards <=
+                  kNarrowBoundaryMaxRegroupFactor) {
+            shards_per_local = num_shards / num_local_shards;
+          } else if (num_local_shards % num_shards == 0 &&
+                     num_local_shards / num_shards <=
+                         kNarrowBoundaryMaxRegroupFactor &&
+                     shard_size % (num_local_shards / num_shards) == 0) {
+            locals_per_shard = num_local_shards / num_shards;
+          } else {
+            return nullptr;
+          }
+          regrouped_dim = d;
+        }
+        // Uneven sharding pads the last source shard to `shard_size`. Reversing
+        // the shards moves that trailing padding to the front of the reversed
+        // axis, and regrouping retains the padded length (`num_shards *
+        // shard_size`), shifting [starts[d], limits[d]) to [extent - limits[d],
+        // extent - starts[d]) when reversed. The halo slice then crops
+        // `pre_halo_shape` (length `extent`) to `size`.
+        const int64_t extent = view.reversed[d] || regrouped_dim == d
+                                   ? num_shards * shard_size
+                                   : source->shape().dimensions(source_dim);
+        halo_starts[d] =
+            view.reversed[d] ? extent - view.limits[d] : view.starts[d];
+        halo_limits[d] = halo_starts[d] + size;
+        pre_halo_shape.set_dimensions(d, extent);
+        needs_halo_slice |= size != extent;
+        continue;
+      }
+      // Unpartitioned view dimension: the requested range must stay inside a
+      // single source shard so each device can slice it locally before
+      // permuting.
+      pre_halo_shape.set_dimensions(d, size);
+      halo_limits[d] = size;
+      std::optional<int64_t> shard_index =
+          SingleCoveringShardIndex(view.starts[d], view.limits[d], shard_size);
+      if (!shard_index.has_value()) {
         return nullptr;
       }
-      window_shape.set_dimensions(d, size);
-      if (IsPartitioned(d)) {
-        halo_starts[d] = starts[d];
-        halo_limits[d] = limits[d];
-        needs_halo_slice |= size != source->shape().dimensions(d);
+      single_source_shard[source_dim] = *shard_index;
+      shard_starts[source_dim] = view.starts[d] % shard_size;
+      shard_limits[source_dim] = shard_starts[source_dim] + size;
+    }
+
+    // Avoid permuting full source shards across the mesh only to crop away most
+    // of each shard afterwards.
+    if (needs_halo_slice && ShapeUtil::ElementsIn(pre_halo_shape) >
+                                kNarrowBoundaryMaxPreHaloToWindowRatio *
+                                    ShapeUtil::ElementsIn(window_shape)) {
+      return nullptr;
+    }
+
+    const HloSharding sharding =
+        target_sharding_.UseNamedShardingLeaf()
+            ? HloSharding::V3ToV2Sharding(target_sharding_.named_sharding())
+            : target_sharding_;
+    const int64_t num_pieces = shards_per_local * locals_per_shard;
+    std::vector<std::vector<std::pair<int64_t, int64_t>>> piece_pairs(
+        num_pieces);
+    std::vector<uint8_t> piece_moves(num_pieces, 0);
+    sharding.EachTile([&](absl::Span<const int64_t> indices, int64_t device) {
+      for (int64_t dim : narrow_dims_) {
+        if (indices[dim] != update_shard_[dim]) {
+          return;
+        }
+      }
+      std::vector<int64_t> source_indices(rank);
+      for (int64_t d = 0; d < rank; ++d) {
+        if (d == regrouped_dim) {
+          continue;
+        }
+        const int64_t source_dim = view.dims[d];
+        if (single_source_shard[source_dim].has_value()) {
+          source_indices[source_dim] = *single_source_shard[source_dim];
+        } else if (view.reversed[d]) {
+          source_indices[source_dim] =
+              ShardCountAtDim(sharding, d) - 1 - indices[d];
+        } else {
+          source_indices[source_dim] = indices[d];
+        }
+      }
+      if (regrouped_dim < 0) {
+        const int64_t source_device =
+            sharding.tile_assignment()(source_indices);
+        piece_moves[0] |= source_device != device;
+        piece_pairs[0].emplace_back(source_device, device);
+        return;
+      }
+      const int64_t regrouped_source_dim = view.dims[regrouped_dim];
+      const int64_t regrouped_source_shards =
+          ShardCountAtDim(sharding, regrouped_source_dim);
+      auto record_piece = [&](int64_t piece, int64_t index) {
+        source_indices[regrouped_source_dim] =
+            view.reversed[regrouped_dim] ? regrouped_source_shards - 1 - index
+                                         : index;
+        const int64_t source_device =
+            sharding.tile_assignment()(source_indices);
+        piece_moves[piece] |= source_device != device;
+        piece_pairs[piece].emplace_back(source_device, device);
+      };
+      if (locals_per_shard > 1) {
+        const int64_t piece = indices[regrouped_dim] % locals_per_shard;
+        record_piece(piece, indices[regrouped_dim] / locals_per_shard);
       } else {
-        pre_halo_shape.set_dimensions(d, size);
-        halo_limits[d] = size;
+        for (int64_t piece = 0; piece < shards_per_local; ++piece) {
+          record_piece(piece,
+                       indices[regrouped_dim] * shards_per_local + piece);
+        }
+      }
+    });
+
+    SpmdBuilder* builder = visitor_.builder();
+    const std::vector<int64_t> strides(rank, 1);
+    // Piece `piece` of every local shard along the regrouped dimension: the
+    // shard of `source` number `piece` of those that make the local shard, or
+    // the local shards that are part number `piece` of their shard of `source`.
+    std::vector<HloInstruction*> pieces;
+    pieces.reserve(num_pieces);
+    for (int64_t piece = 0; piece < num_pieces; ++piece) {
+      std::vector<int64_t> piece_starts = shard_starts;
+      std::vector<int64_t> piece_limits = shard_limits;
+      if (locals_per_shard > 1) {
+        const int64_t source_dim = view.dims[regrouped_dim];
+        const int64_t part_size =
+            shard_shape.dimensions(source_dim) / locals_per_shard;
+        const int64_t part =
+            view.reversed[regrouped_dim] ? locals_per_shard - 1 - piece : piece;
+        piece_starts[source_dim] = part * part_size;
+        piece_limits[source_dim] = (part + 1) * part_size;
+      }
+      HloInstruction* window = visitor_.GetPartitionedHlo(source).hlo();
+      ABSL_ASSIGN_OR_RETURN(Shape cut_shape, ShapeInference::InferSliceShape(
+                                            window->shape(), piece_starts,
+                                            piece_limits, strides));
+      if (!ShapeUtil::Compatible(cut_shape, window->shape())) {
+        PreserveLayoutOrderAndElementSize(window->shape(), cut_shape);
+        window = builder->AddInstruction(HloInstruction::CreateSlice(
+            cut_shape, window, piece_starts, piece_limits, strides));
+      }
+      if (piece_moves[piece]) {
+        absl::c_sort(piece_pairs[piece]);
+        window = visitor_.collective_ops_creator().create_collective_permute(
+            builder, window, piece_pairs[piece], visitor_.NewChannel());
+      }
+      window = TransposeAndReverseLocal(window, view);
+      pieces.push_back(window);
+    }
+
+    HloInstruction* window = pieces[0];
+    if (shards_per_local > 1) {
+      Shape local_shape = window->shape();
+      local_shape.set_dimensions(
+          regrouped_dim,
+          shards_per_local * window->shape().dimensions(regrouped_dim));
+      window = builder->AddInstruction(HloInstruction::CreateConcatenate(
+          local_shape, pieces, regrouped_dim));
+    } else if (locals_per_shard > 1) {
+      // Only the collective-permute of its own part sends to a device.
+      HloInstruction* ordinal = MakeTiledPartitionOrdinals(
+          target_sharding_, visitor_.MakePartitioningState().partition_id,
+          builder)[regrouped_dim];
+      const PrimitiveType ordinal_type = ordinal->shape().element_type();
+      HloInstruction* part =
+          builder->AddInstruction(HloInstruction::CreateBinary(
+              ordinal->shape(), HloOpcode::kRemainder, ordinal,
+              builder->AddInstruction(HloInstruction::CreateConstant(
+                  LiteralUtil::CreateR0(ordinal_type, locals_per_shard)))));
+      for (int64_t piece = 1; piece < locals_per_shard; ++piece) {
+        HloInstruction* is_part =
+            builder->AddInstruction(HloInstruction::CreateCompare(
+                ShapeUtil::MakeScalarShape(PRED), part,
+                builder->AddInstruction(HloInstruction::CreateConstant(
+                    LiteralUtil::CreateR0(ordinal_type, piece))),
+                ComparisonDirection::kEq));
+        window = builder->AddInstruction(HloInstruction::CreateTernary(
+            window->shape(), HloOpcode::kSelect,
+            Broadcast(ShapeUtil::ChangeElementType(window->shape(), PRED),
+                      is_part),
+            pieces[piece], window));
       }
     }
-    ABSL_ASSIGN_OR_RETURN(HloInstruction * window,
-                     CutFromShards(source, starts, limits));
-    if (window == nullptr || !needs_halo_slice) {
+    if (needs_halo_slice) {
+      const Shape tiled_window_shape = TiledShapeForHalo(window_shape);
+      for (int64_t dim : narrow_dims_) {
+        halo_limits[dim] = tiled_window_shape.dimensions(dim);
+      }
+      ABSL_ASSIGN_OR_RETURN(auto sliced,
+                       HandleSliceHelper(tiled_window_shape, halo_starts,
+                                         halo_limits, strides, target_sharding_,
+                                         AsPartitioned(window, pre_halo_shape),
+                                         target_sharding_, builder));
+      if (!sliced.has_value()) {
+        return nullptr;
+      }
+      window = sliced->hlo();
+    }
+    if (!reaches_beyond_source) {
       return window;
     }
-    ABSL_ASSIGN_OR_RETURN(
-        auto sliced,
-        HandleSliceHelper(window_shape, halo_starts, halo_limits,
-                          std::vector<int64_t>(rank, 1), local_sharding_,
-                          AsPartitioned(window, pre_halo_shape),
-                          local_sharding_, visitor_.builder()));
-    return sliced.has_value() ? sliced->hlo() : nullptr;
+    return Pad(
+        window, window_shape, beyond_source,
+        CreateZero(ShapeUtil::MakeScalarShape(window_shape.element_type()),
+                   builder));
+  }
+
+  // Returns the local shard of `view` of `node` built from views of its
+  // operands, or nullptr if it cannot be built that way. A slice, a reverse, a
+  // transpose and a reshape that moves size-1 dimensions only change which
+  // elements of their operand the view reads, and an elementwise op is the
+  // same op on the views of its operands.
+  absl::StatusOr<HloInstruction*> LocalizeViewOfOperands(
+      const HloInstruction* node, View view) {
+    const int64_t rank = view.dims.size();
+    switch (node->opcode()) {
+      case HloOpcode::kCopy:
+        return LocalizeView(node->operand(0), std::move(view));
+      case HloOpcode::kSlice:
+        for (int64_t d = 0; d < rank; ++d) {
+          if (node->slice_strides(view.dims[d]) != 1) {
+            return nullptr;
+          }
+          view.starts[d] += node->slice_starts(view.dims[d]);
+          view.limits[d] += node->slice_starts(view.dims[d]);
+        }
+        return LocalizeView(node->operand(0), std::move(view));
+      case HloOpcode::kReverse:
+        for (int64_t d = 0; d < rank; ++d) {
+          if (!absl::c_linear_search(node->dimensions(), view.dims[d])) {
+            continue;
+          }
+          const int64_t size = node->shape().dimensions(view.dims[d]);
+          const int64_t start = view.starts[d];
+          view.starts[d] = size - view.limits[d];
+          view.limits[d] = size - start;
+          view.reversed[d] = !view.reversed[d];
+        }
+        return LocalizeView(node->operand(0), std::move(view));
+      case HloOpcode::kTranspose:
+        for (int64_t d = 0; d < rank; ++d) {
+          view.dims[d] = node->dimensions(view.dims[d]);
+        }
+        return LocalizeView(node->operand(0), std::move(view));
+      case HloOpcode::kReshape: {
+        std::optional<std::vector<int64_t>> moved =
+            ReshapeAsTranspose(node->operand(0)->shape(), node->shape());
+        if (!moved.has_value()) {
+          return nullptr;
+        }
+        for (int64_t d = 0; d < rank; ++d) {
+          view.dims[d] = (*moved)[view.dims[d]];
+        }
+        return LocalizeView(node->operand(0), std::move(view));
+      }
+      default: {
+        if (!IsExpandableElementwise(node)) {
+          return nullptr;
+        }
+        std::vector<HloInstruction*> local_operands;
+        local_operands.reserve(node->operand_count());
+        for (const HloInstruction* operand : node->operands()) {
+          if (!ShapeUtil::SameDimensions(operand->shape(), node->shape())) {
+            return nullptr;
+          }
+          ABSL_ASSIGN_OR_RETURN(HloInstruction * local_operand,
+                           LocalizeView(operand, view));
+          if (local_operand == nullptr) {
+            return nullptr;
+          }
+          local_operands.push_back(local_operand);
+        }
+        Shape local_shape = ShapeUtil::ChangeElementType(
+            local_operands[0]->shape(), node->shape().element_type());
+        if (local_shape.has_layout()) {
+          if (node->shape().has_layout()) {
+            local_shape.mutable_layout()->set_element_size_in_bits(
+                node->shape().layout().element_size_in_bits());
+          } else if (local_operands[0]->shape().element_type() !=
+                     node->shape().element_type()) {
+            local_shape.mutable_layout()->set_element_size_in_bits(0);
+          }
+        }
+        return visitor_.builder()->AddInstruction(
+            node->CloneWithNewOperands(local_shape, local_operands));
+      }
+    }
+  }
+
+  // Returns the local shard of `view` of `node`, or nullptr if it cannot be
+  // built.
+  absl::StatusOr<HloInstruction*> LocalizeView(const HloInstruction* node,
+                                               const View& view) {
+    const std::pair<const HloInstruction*, View> key(node, view);
+    if (auto it = view_memo_.find(key); it != view_memo_.end()) {
+      return it->second;
+    }
+    if (node->shape().is_dynamic() ||
+        ++num_visited_ > kNarrowBoundaryMaxVisited) {
+      return nullptr;
+    }
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * local,
+                     LocalizeViewOfOperands(node, view));
+    if (local == nullptr) {
+      // A view that leaves the partitioned dimensions as they are is a slice, a
+      // transpose and a reverse of the local shard of `node`.
+      const int64_t rank = view.dims.size();
+      bool keeps_partitioned_dims = true;
+      for (int64_t d = 0; d < rank; ++d) {
+        const bool keeps_dim = view.dims[d] == d && !view.reversed[d] &&
+                               view.starts[d] == 0 &&
+                               view.limits[d] == node->shape().dimensions(d);
+        keeps_partitioned_dims &=
+            keeps_dim || (!IsPartitioned(d) && !IsPartitioned(view.dims[d]));
+      }
+      if (keeps_partitioned_dims) {
+        ABSL_ASSIGN_OR_RETURN(local, Localize(node));
+      }
+      if (local == nullptr) {
+        ABSL_ASSIGN_OR_RETURN(local, ExtractSourceView(node, view));
+      } else {
+        std::vector<int64_t> starts(rank, 0);
+        std::vector<int64_t> limits(local->shape().dimensions().begin(),
+                                    local->shape().dimensions().end());
+        for (int64_t d = 0; d < rank; ++d) {
+          if (!IsPartitioned(d)) {
+            starts[view.dims[d]] = view.starts[d];
+            limits[view.dims[d]] = view.limits[d];
+          }
+        }
+        const std::vector<int64_t> strides(rank, 1);
+        ABSL_ASSIGN_OR_RETURN(Shape cut_shape,
+                         ShapeInference::InferSliceShape(local->shape(), starts,
+                                                         limits, strides));
+        if (!ShapeUtil::Compatible(cut_shape, local->shape())) {
+          PreserveLayoutOrderAndElementSize(local->shape(), cut_shape);
+          local =
+              visitor_.builder()->AddInstruction(HloInstruction::CreateSlice(
+                  cut_shape, local, starts, limits, strides));
+        }
+        local = TransposeAndReverseLocal(local, view);
+      }
+    }
+    view_memo_.emplace(key, local);
+    return local;
   }
 
   // When all sharded dimensions are narrow (so only the single update shard
@@ -6270,27 +7256,40 @@ class NarrowBoundaryLocalizer {
             visitor_.builder()->AddInstruction(HloInstruction::CreateConstant(
                 LiteralUtil::GetFirstScalarLiteral(node->literal()))));
       case HloOpcode::kBroadcast: {
-        if (!ShapeUtil::IsScalar(node->operand(0)->shape())) {
+        const HloInstruction* operand = node->operand(0);
+        // A rank-1 iota broadcast along one dimension holds the indices along
+        // that dimension, as an iota of the result shape does.
+        if (operand->opcode() == HloOpcode::kIota &&
+            node->dimensions().size() == 1) {
+          return LocalizeIndices(node->shape(), local_shape,
+                                 node->dimensions(0));
+        }
+        if (!ShapeUtil::IsScalar(operand->shape())) {
           return nullptr;
         }
-        ABSL_ASSIGN_OR_RETURN(HloInstruction * scalar,
-                         LocalizeScalar(node->operand(0)));
+        ABSL_ASSIGN_OR_RETURN(HloInstruction * scalar, LocalizeScalar(operand));
         return Broadcast(local_shape, scalar);
       }
-      case HloOpcode::kIota: {
-        const int64_t dim = Cast<HloIotaInstruction>(node)->iota_dimension();
-        if (IsPartitioned(dim)) {
-          return nullptr;
-        }
-        return visitor_.builder()->AddInstruction(
-            HloInstruction::CreateIota(local_shape, dim));
-      }
+      case HloOpcode::kIota:
+        return LocalizeIndices(
+            node->shape(), local_shape,
+            Cast<HloIotaInstruction>(node)->iota_dimension());
       case HloOpcode::kPad:
         return LocalizePad(node, local_shape);
       case HloOpcode::kConcatenate:
         return LocalizeConcatenate(node, local_shape);
       case HloOpcode::kSlice:
-        return LocalizeSlice(node, local_shape);
+      case HloOpcode::kReverse:
+      case HloOpcode::kTranspose:
+      case HloOpcode::kReshape: {
+        const View view = WholeView(node->shape());
+        ABSL_ASSIGN_OR_RETURN(HloInstruction * local,
+                         LocalizeViewOfOperands(node, view));
+        if (local != nullptr) {
+          return local;
+        }
+        return ExtractSourceView(node, view);
+      }
       case HloOpcode::kDynamicUpdateSlice:
         return LocalizeDynamicUpdateSlice(node, local_shape);
       case HloOpcode::kCustomCall:
@@ -6306,14 +7305,40 @@ class NarrowBoundaryLocalizer {
     }
   }
 
+  // Returns the local shard of the indices along `dim` of an array of
+  // `full_shape`, or nullptr if it cannot be built.
+  absl::StatusOr<HloInstruction*> LocalizeIndices(const Shape& full_shape,
+                                                  const Shape& local_shape,
+                                                  int64_t dim) {
+    SpmdBuilder* builder = visitor_.builder();
+    if (!IsPartitioned(dim)) {
+      return builder->AddInstruction(
+          HloInstruction::CreateIota(local_shape, dim));
+    }
+    // The indices of a shard start at its offset, which is exact in an integer
+    // type.
+    const PrimitiveType type = local_shape.element_type();
+    if (!primitive_util::IsIntegralType(type)) {
+      return nullptr;
+    }
+    const int64_t offset_dims[] = {dim};
+    HloInstruction* offset =
+        MakePartitionOffsets(full_shape, local_sharding_,
+                             visitor_.MakePartitioningState().partition_id,
+                             builder, type, offset_dims)[dim];
+    return builder->AddInstruction(HloInstruction::CreateBinary(
+        local_shape, HloOpcode::kAdd,
+        builder->AddInstruction(HloInstruction::CreateIota(local_shape, dim)),
+        Broadcast(local_shape, offset)));
+  }
+
   absl::StatusOr<HloInstruction*> LocalizePad(const HloInstruction* pad,
                                               const Shape& local_shape) {
     const HloInstruction* operand = pad->operand(0);
     // Negative padding drops elements, so the pad is taken as a padded window
     // of its operand.
     const int64_t rank = pad->shape().dimensions().size();
-    std::vector<int64_t> starts(rank);
-    std::vector<int64_t> limits(rank);
+    View view = WholeView(operand->shape());
     Shape window_shape = operand->shape();
     PaddingConfig window_padding = MakeNoPaddingConfig(rank);
     for (int64_t d = 0; d < rank; ++d) {
@@ -6332,20 +7357,14 @@ class NarrowBoundaryLocalizer {
                          LocalizeScalar(pad->operand(1)));
         return Broadcast(local_shape, pad_value);
       }
-      starts[d] = first - low;
-      limits[d] = last - low;
+      view.starts[d] = first - low;
+      view.limits[d] = last - low;
       window_shape.set_dimensions(d, last - first);
       window_padding.mutable_dimensions(d)->set_edge_padding_low(first);
       window_padding.mutable_dimensions(d)->set_edge_padding_high(
           pad->shape().dimensions(d) - last);
     }
-    HloInstruction* window = nullptr;
-    if (ShapeUtil::Compatible(window_shape, operand->shape())) {
-      ABSL_ASSIGN_OR_RETURN(window, Localize(operand));
-    }
-    if (window == nullptr) {
-      ABSL_ASSIGN_OR_RETURN(window, ExtractSourceWindow(operand, starts, limits));
-    }
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * window, LocalizeView(operand, view));
     if (window == nullptr) {
       return nullptr;
     }
@@ -6370,40 +7389,6 @@ class NarrowBoundaryLocalizer {
     }
     return visitor_.builder()->AddInstruction(HloInstruction::CreateConcatenate(
         local_shape, local_operands, concatenate->concatenate_dimension()));
-  }
-
-  absl::StatusOr<HloInstruction*> LocalizeSlice(const HloInstruction* slice,
-                                                const Shape& local_shape) {
-    const HloInstruction* operand = slice->operand(0);
-    const int64_t rank = slice->shape().dimensions().size();
-    const std::vector<int64_t> strides(rank, 1);
-    if (!absl::c_equal(slice->slice_strides(), strides)) {
-      return nullptr;
-    }
-    // A slice along the replicated dimensions only is a slice of the local
-    // shard of the operand, if that can be built.
-    std::vector<int64_t> starts(rank, 0);
-    std::vector<int64_t> limits(local_shape.dimensions().begin(),
-                                local_shape.dimensions().end());
-    bool slices_partitioned_dim = false;
-    for (int64_t d = 0; d < rank; ++d) {
-      if (IsPartitioned(d)) {
-        slices_partitioned_dim |=
-            slice->shape().dimensions(d) != operand->shape().dimensions(d);
-      } else {
-        starts[d] = slice->slice_starts(d);
-        limits[d] = slice->slice_limits(d);
-      }
-    }
-    if (!slices_partitioned_dim) {
-      ABSL_ASSIGN_OR_RETURN(HloInstruction * local_operand, Localize(operand));
-      if (local_operand != nullptr) {
-        return visitor_.builder()->AddInstruction(HloInstruction::CreateSlice(
-            local_shape, local_operand, starts, limits, strides));
-      }
-    }
-    return ExtractSourceWindow(operand, slice->slice_starts(),
-                               slice->slice_limits());
   }
 
   absl::StatusOr<HloInstruction*> LocalizeDynamicUpdateSlice(
@@ -6462,9 +7447,9 @@ class NarrowBoundaryLocalizer {
     if (local_operand == nullptr) {
       return nullptr;
     }
-    return visitor_.EmitWrapOnLocalShard(local_operand, operand->shape(),
-                                         local_sharding_, *dim, *left_amount,
-                                         *right_amount);
+    return visitor_.EmitWrapOnLocalShard(
+        local_operand, TiledShapeForHalo(operand->shape()), target_sharding_,
+        *dim, *left_amount, *right_amount);
   }
 
   absl::StatusOr<HloInstruction*> LocalizeElementwise(
@@ -6493,6 +7478,8 @@ class NarrowBoundaryLocalizer {
   const std::vector<int64_t> narrow_dims_;
   const std::vector<int64_t> update_shard_;
   absl::flat_hash_map<const HloInstruction*, HloInstruction*> memo_;
+  absl::flat_hash_map<std::pair<const HloInstruction*, View>, HloInstruction*>
+      view_memo_;
   int num_visited_ = 0;
 };
 
@@ -6502,7 +7489,8 @@ absl::StatusOr<HloInstruction*>
 SpmdPartitioningVisitor::TryLocalizeNarrowBoundaryUpdate(
     const HloInstruction* hlo, const HloInstruction* piece_update_tensor,
     const std::vector<int64_t>& piece_dus_starts, const Shape& target_shape,
-    HloInstruction* zero_elem_op) {
+    HloInstruction* zero_elem_op,
+    absl::Span<const HloInstruction* const> pending_unaries) {
   const HloSharding& sharding = hlo->sharding();
   // Preprocess strips manual subgroups only from direct operands, while
   // NarrowBoundaryLocalizer traverses deeper operands.
@@ -6511,6 +7499,9 @@ SpmdPartitioningVisitor::TryLocalizeNarrowBoundaryUpdate(
     return nullptr;
   }
   const Shape& update_shape = piece_update_tensor->shape();
+  if (target_shape.is_dynamic() || update_shape.is_dynamic()) {
+    return nullptr;
+  }
   const Shape target_shard_shape = MakePartitionedShape(target_shape, sharding);
   const int64_t rank = target_shape.dimensions().size();
   std::vector<int64_t> narrow_dims;
@@ -6526,11 +7517,12 @@ SpmdPartitioningVisitor::TryLocalizeNarrowBoundaryUpdate(
     int64_t part_size = target_shape.dimensions(d);
     if (ShardCountAtDim(sharding, d) > 1 && size < part_size) {
       const int64_t shard_size = target_shard_shape.dimensions(d);
-      const int64_t shard = start / shard_size;
-      if ((start + size - 1) / shard_size == shard) {
+      if (std::optional<int64_t> shard =
+              SingleCoveringShardIndex(start, start + size, shard_size);
+          shard.has_value()) {
         narrow_dims.push_back(d);
-        update_shard[d] = shard;
-        part_start = shard * shard_size;
+        update_shard[d] = *shard;
+        part_start = *shard * shard_size;
         part_size = shard_size;
       }
     }
@@ -6542,15 +7534,56 @@ SpmdPartitioningVisitor::TryLocalizeNarrowBoundaryUpdate(
     return nullptr;
   }
 
-  NarrowBoundaryLocalizer localizer(*this, sharding, target_shard_shape,
-                                    narrow_dims, update_shard);
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * update,
-                   localizer.Localize(piece_update_tensor));
+  // The callers read the result only where the update is written. Along the
+  // partitioned dimensions the rest of the target may therefore hold what
+  // surrounds the update in its sources, which saves the halo exchanges that
+  // cut the update out of them and pad it into place.
+  Shape placed_shape = update_shape;
+  Shape placed_local_shape = update_shape;
+  PaddingConfig remaining_placement = placement;
+  bool extends_partitioned = false;
+  for (int64_t d = 0; d < rank; ++d) {
+    const int64_t num_shards = ShardCountAtDim(sharding, d);
+    if (num_shards > 1 && update_shard[d] < 0) {
+      if (placement.dimensions(d).edge_padding_low() > 0 ||
+          placement.dimensions(d).edge_padding_high() > 0) {
+        placed_shape.set_dimensions(d, target_shape.dimensions(d));
+        placed_local_shape.set_dimensions(d, target_shard_shape.dimensions(d));
+        remaining_placement.mutable_dimensions(d)->set_edge_padding_low(0);
+        remaining_placement.mutable_dimensions(d)->set_edge_padding_high(0);
+        extends_partitioned = true;
+      } else {
+        placed_local_shape.set_dimensions(
+            d, CeilOfRatio(update_shape.dimensions(d), num_shards));
+      }
+    }
+  }
+  std::optional<NarrowBoundaryLocalizer> localizer;
+  HloInstruction* update = nullptr;
+  const bool exceeds_unary_element_limit = ExceedsPendingUnaryElementLimit(
+      placed_local_shape, update_shape, piece_dus_starts, target_shape,
+      sharding, pending_unaries);
+  if (extends_partitioned && !exceeds_unary_element_limit) {
+    localizer.emplace(*this, sharding, target_shard_shape, narrow_dims,
+                      update_shard);
+    ABSL_ASSIGN_OR_RETURN(update, localizer->LocalizeWithSurroundings(
+                                 piece_update_tensor, placement));
+  }
+  if (update == nullptr) {
+    placed_shape = update_shape;
+    remaining_placement = placement;
+    // Use a fresh localizer for the fallback so a failed surroundings probe
+    // neither consumes its visit budget nor leaves stale entries in view_memo_.
+    localizer.emplace(*this, sharding, target_shard_shape, narrow_dims,
+                      update_shard);
+    ABSL_ASSIGN_OR_RETURN(update, localizer->Localize(piece_update_tensor));
+  }
   if (update == nullptr) {
     return nullptr;
   }
-  ABSL_ASSIGN_OR_RETURN(
-      update, localizer.Pad(update, update_shape, placement, zero_elem_op));
+  update = ApplyPendingUnaries(update, pending_unaries, &b_);
+  ABSL_ASSIGN_OR_RETURN(update, localizer->Pad(update, placed_shape,
+                                          remaining_placement, zero_elem_op));
   if (update == nullptr ||
       !ShapeUtil::Compatible(update->shape(), target_shard_shape)) {
     return nullptr;
@@ -6563,7 +7596,8 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
     HloInstruction* hlo, const HloInstruction* input_tensor,
     const HloInstruction* piece_update_tensor,
     std::vector<int64_t> piece_dus_starts, HloInstruction* current_input,
-    HloInstruction* zeroElemOp) {
+    HloInstruction* zeroElemOp,
+    absl::Span<const HloInstruction* const> pending_unaries) {
   auto add_hlo = [&](std::unique_ptr<HloInstruction> to_add) {
     return b_.AddInstruction(std::move(to_add));
   };
@@ -6572,7 +7606,11 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
   // slices' operands at the shard shape instead of padding the narrow result,
   // when that lets at least one slice skip its communication.
   if (IsExpandableElementwise(piece_update_tensor) &&
-      piece_update_tensor->user_count() == 1) {
+      piece_update_tensor->user_count() == 1 &&
+      !ExceedsPendingUnaryElementLimit(
+          MakePartitionedShape(hlo->shape(), hlo->sharding()),
+          piece_update_tensor->shape(), piece_dus_starts, hlo->shape(),
+          hlo->sharding(), pending_unaries)) {
     // Every op of the chain must be used only within it, so that the narrow
     // chain and the partitioned slices feeding it die afterwards.
     absl::flat_hash_set<const HloInstruction*> chain;
@@ -6601,6 +7639,10 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
                                   piece_dus_starts, current_input, zeroElemOp,
                                   chain, memo, &any_comm_free));
       if (expanded != nullptr && any_comm_free) {
+        if (!pending_unaries.empty()) {
+          expanded = ApplyPendingUnaries(expanded, pending_unaries, &b_);
+          expanded->set_sharding(hlo->sharding());
+        }
         return expanded;
       }
     }
@@ -6671,7 +7713,7 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
         ABSL_ASSIGN_OR_RETURN(HloInstruction * localized,
                          TryLocalizeNarrowBoundaryUpdate(
                              hlo, piece_update_tensor, piece_dus_starts,
-                             hlo->shape(), zeroElemOp));
+                             hlo->shape(), zeroElemOp, pending_unaries));
         if (localized != nullptr) {
           return localized;
         }
@@ -6680,9 +7722,10 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
       // handler) or have a different sharding.
       Shape broadcast_shape =
           MakePartitionedShape(hlo->shape(), hlo->sharding());
-      newOperand = add_hlo(HloInstruction::CreateBroadcast(
-          broadcast_shape, GetPartitionedHlo(actual_update->operand(0)).hlo(),
-          {}));
+      HloInstruction* scalar_val = ApplyPendingUnaries(
+          GetPartitionedHlo(scalar).Replicate().hlo(), pending_unaries, &b_);
+      newOperand = add_hlo(
+          HloInstruction::CreateBroadcast(broadcast_shape, scalar_val, {}));
       newOperand->set_sharding(hlo->sharding());
     }
   } else {
@@ -6911,13 +7954,16 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
             needs_pad = false;
           }
 
-          if (needs_slice) {
-            ABSL_ASSIGN_OR_RETURN(replacement,
-                             SliceUpdatePieceSource(
-                                 sd->source->shape(), sd->source->sharding(),
-                                 sd->sharding, replacement, new_slice_starts,
-                                 new_slice_limits, new_slice_strides, &b_));
+          ABSL_ASSIGN_OR_RETURN(
+              std::optional<PartitionedHlo> sliced,
+              SliceSourceAndApplyPendingUnaries(
+                  hlo, piece_update_tensor, piece_dus_starts, *sd, replacement,
+                  needs_slice, new_slice_starts, new_slice_limits,
+                  new_slice_strides, pending_unaries, &b_));
+          if (!sliced.has_value()) {
+            return nullptr;
           }
+          replacement = *sliced;
 
           if (needs_pad) {
             Shape base_padded_shape = replacement.base_shape();
@@ -6952,141 +7998,35 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
           newOperand->set_sharding(hlo->sharding());
         } else {
           // Original path
-          bool is_communication_free =
-              replacement.sharding() == hlo->sharding();
-          std::vector<int64_t> local_starts_comms_free = new_slice_starts;
-          std::vector<int64_t> local_limits_comms_free = new_slice_limits;
-          PaddingConfig local_pc_comms_free = padding_config2;
-
-          for (int64_t i = 0; i < hlo->shape().dimensions().size(); ++i) {
-            if (!is_communication_free) {
-              break;
-            }
-            if (ShardCountAtDim(hlo->sharding(), i) > 1) {
-              // Use the current piece start offset rather than the outer DUS
-              // index so concatenate sub pieces and full size dims reflect
-              // their actual placement.
-              int64_t dus_start = piece_dus_starts[i];
-              int64_t slice_start = sd->starts[i];
-              if (absl::c_linear_search(reverse_dims, i)) {
-                slice_start = sd->source->shape().dimensions(i) - sd->limits[i];
-              }
-              int64_t slice_size = piece_update_tensor->shape().dimensions(i);
-
-              bool perfectly_aligned = (slice_start == dus_start) &&
-                                       (sd->source->shape().dimensions(i) ==
-                                        hlo->shape().dimensions(i));
-
-              int64_t operand_shard_size =
-                  MakePartitionedShape(sd->source->shape(), hlo->sharding())
-                      .dimensions(i);
-              int64_t input_shard_size =
-                  MakePartitionedShape(hlo->shape(), hlo->sharding())
-                      .dimensions(i);
-
-              bool single_matching_shard = false;
-              int64_t local_slice_start_val = 0;
-              int64_t local_slice_limit_val = operand_shard_size;
-              int64_t local_pad_low_val = 0;
-              int64_t local_pad_high_val = 0;
-
-              if (!perfectly_aligned && operand_shard_size > 0 &&
-                  input_shard_size > 0) {
-                int64_t S_other_start = slice_start / operand_shard_size;
-                int64_t S_other_end =
-                    (slice_start + slice_size - 1) / operand_shard_size;
-                int64_t S_input_start = dus_start / input_shard_size;
-                int64_t S_input_end =
-                    (dus_start + slice_size - 1) / input_shard_size;
-
-                if (S_other_start == S_other_end &&
-                    S_input_start == S_input_end &&
-                    S_other_start == S_input_start) {
-                  single_matching_shard = true;
-                  local_slice_start_val = slice_start % operand_shard_size;
-                  local_slice_limit_val = local_slice_start_val + slice_size;
-                  local_pad_low_val = dus_start % input_shard_size;
-                  local_pad_high_val =
-                      input_shard_size - (local_pad_low_val + slice_size);
-                }
-              }
-
-              if (perfectly_aligned) {
-                local_starts_comms_free[i] = 0;
-                local_limits_comms_free[i] = operand_shard_size;
-                auto* dims = local_pc_comms_free.mutable_dimensions(i);
-                dims->set_edge_padding_low(0);
-                dims->set_edge_padding_high(0);
-                dims->set_interior_padding(0);
-              } else if (single_matching_shard) {
-                local_starts_comms_free[i] = local_slice_start_val;
-                local_limits_comms_free[i] = local_slice_limit_val;
-                auto* dims = local_pc_comms_free.mutable_dimensions(i);
-                dims->set_edge_padding_low(local_pad_low_val);
-                dims->set_edge_padding_high(local_pad_high_val);
-                dims->set_interior_padding(0);
-              } else {
-                is_communication_free = false;
-              }
-            }
-          }
-
-          if (is_communication_free) {
-            newOperand = replacement.hlo();
-
-            bool local_needs_slice = false;
-            for (int64_t i = 0; i < hlo->shape().dimensions().size(); ++i) {
-              if (local_starts_comms_free[i] > 0 ||
-                  local_limits_comms_free[i] <
-                      newOperand->shape().dimensions(i)) {
-                local_needs_slice = true;
-                break;
-              }
-            }
-
-            if (local_needs_slice) {
-              ABSL_ASSIGN_OR_RETURN(Shape local_shape,
-                               ShapeInference::InferSliceShape(
-                                   newOperand->shape(), local_starts_comms_free,
-                                   local_limits_comms_free, new_slice_strides));
-              newOperand = add_hlo(HloInstruction::CreateSlice(
-                  local_shape, newOperand, local_starts_comms_free,
-                  local_limits_comms_free, new_slice_strides));
-            }
-
-            bool local_needs_pad = false;
-            for (int64_t i = 0; i < hlo->shape().dimensions().size(); ++i) {
-              if (local_pc_comms_free.dimensions(i).edge_padding_low() > 0 ||
-                  local_pc_comms_free.dimensions(i).edge_padding_high() > 0) {
-                local_needs_pad = true;
-                break;
-              }
-            }
-
-            if (local_needs_pad || needs_pad) {
-              newOperand = add_hlo(HloInstruction::CreatePad(
-                  MakePartitionedShape(hlo->shape(), hlo->sharding()),
-                  newOperand, zeroElemOp, local_pc_comms_free));
-            }
-          } else {
+          ABSL_ASSIGN_OR_RETURN(
+              newOperand,
+              TryExtractCommunicationFreeSliceOperand(
+                  hlo, piece_update_tensor, piece_dus_starts, *sd, reverse_dims,
+                  replacement, new_slice_starts, new_slice_limits,
+                  new_slice_strides, padding_config2, needs_pad, zeroElemOp,
+                  pending_unaries, &b_));
+          if (newOperand == nullptr) {
             // Building a narrow piece on the shards that it is written to
             // usually moves less data than slicing it out of its source for
             // every shard.
             ABSL_ASSIGN_OR_RETURN(HloInstruction * localized,
                              TryLocalizeNarrowBoundaryUpdate(
                                  hlo, piece_update_tensor, piece_dus_starts,
-                                 hlo->shape(), zeroElemOp));
+                                 hlo->shape(), zeroElemOp, pending_unaries));
             if (localized != nullptr) {
               return localized;
             }
 
-            if (needs_slice) {
-              ABSL_ASSIGN_OR_RETURN(replacement,
-                               SliceUpdatePieceSource(
-                                   sd->source->shape(), sd->source->sharding(),
-                                   sd->sharding, replacement, new_slice_starts,
-                                   new_slice_limits, new_slice_strides, &b_));
+            ABSL_ASSIGN_OR_RETURN(
+                std::optional<PartitionedHlo> sliced,
+                SliceSourceAndApplyPendingUnaries(
+                    hlo, piece_update_tensor, piece_dus_starts, *sd,
+                    replacement, needs_slice, new_slice_starts,
+                    new_slice_limits, new_slice_strides, pending_unaries, &b_));
+            if (!sliced.has_value()) {
+              return nullptr;
             }
+            replacement = *sliced;
 
             if (needs_pad) {
               newOperand =
