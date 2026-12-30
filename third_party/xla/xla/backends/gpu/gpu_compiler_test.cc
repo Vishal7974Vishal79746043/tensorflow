@@ -1060,12 +1060,15 @@ class GpuCompilerWhileLoopSinkingTest : public GpuCompilerTest {
  protected:
   // Compiles the template with `zeros_use` and returns how many f32[128,128]
   // buffers the while loop carries in its state.
-  absl::StatusOr<int64_t> CountCarriedBuffers(absl::string_view zeros_use,
-                                              bool sink_broadcasts) {
+  absl::StatusOr<int64_t> CountCarriedBuffers(
+      absl::string_view zeros_use, bool sink_broadcasts,
+      bool enable_enzyme_comms_opt = false) {
     HloModuleConfig config = GetModuleConfigForTest();
     config.mutable_debug_options()
         .set_xla_gpu_experimental_while_loop_sink_broadcast_constants(
             sink_broadcasts);
+    config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(
+        enable_enzyme_comms_opt);
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<HloModule> module,
         GetOptimizedModule(absl::StrReplaceAll(kSinkBroadcastTemplate,
@@ -1152,6 +1155,16 @@ TEST_F(GpuCompilerWhileLoopSinkingTest, KeepsBroadcastNoUseCanFuse) {
 TEST_F(GpuCompilerWhileLoopSinkingTest, SinksBroadcastWithOneFusibleUse) {
   EXPECT_THAT(CountCarriedBuffers(kInPlaceAndFusibleUse, true),
               absl_testing::IsOkAndHolds(1));
+}
+
+TEST_F(GpuCompilerWhileLoopSinkingTest,
+       SinksFusibleAndKeepsNonFusibleWithEnzymeCommsOpt) {
+  EXPECT_THAT(CountCarriedBuffers(kFusibleUse, /*sink_broadcasts=*/false,
+                                  /*enable_enzyme_comms_opt=*/true),
+              absl_testing::IsOkAndHolds(1));
+  EXPECT_THAT(CountCarriedBuffers(kDotUse, /*sink_broadcasts=*/false,
+                                  /*enable_enzyme_comms_opt=*/true),
+              absl_testing::IsOkAndHolds(2));
 }
 
 TEST_F(GpuCompilerWhileLoopSinkingTest, MatchesReferenceWithFlag) {
@@ -1949,6 +1962,19 @@ TEST_F(PassOrderTest, StableSortExpanderRunsAfterDynamicPadder) {
   VerifyPassOrder(
       /*first_pass_regex=*/"dynamic_padder",
       /*last_pass_regex=*/"stable-sort-expander");
+}
+
+TEST_F(PassOrderTest, ScatterExpandersRunAfterDynamicPadder) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options()
+      .set_xla_gpu_enable_scatter_determinism_expander(true);
+  CompileModule(config);
+  for (absl::string_view pass :
+       {"select_and_scatter_expander", "scatter_determinism_expander",
+        "scatter_expander", "gpu_scatter_expander"}) {
+    VerifyPassOrder(/*first_pass_regex=*/"dynamic_padder",
+                    /*last_pass_regex=*/pass);
+  }
 }
 
 MATCHER_P(HasExpectedPasses, expected_pass_names, "") {
@@ -5017,6 +5043,13 @@ ENTRY %main (a: f32[]) -> f32[] {
 }
 
 TEST_F(GpuCompilerTest, InlinesSingleShardShardyManualComputationOnGpu) {
+  // Boundary shape custom calls are omitted because trivial single-shard manual
+  // computations are canonicalized away before HLO, and ShardyXLA(false)
+  // rejects unlowered shape custom calls. We keep this synthetic HLO test to
+  // ensure EraseXlaLateFrontendAttributes preserves `inlineable="xla_late"` on
+  // `xla.sdy.manual_computation_body`, ShardyXLA(false) erases it and renames
+  // the callee to `inlineable_callee`, and the post-SPMD CallInliner inlines
+  // the call.
   constexpr absl::string_view kHloText = R"hlo(
 HloModule InlinesSingleShardShardyManualComputationOnGpu
 
@@ -5027,9 +5060,7 @@ HloModule InlinesSingleShardShardyManualComputationOnGpu
 
 ENTRY %main (a: f32[4]) -> f32[4] {
   %a = f32[4] parameter(0)
-  %global_to_local = f32[4] custom-call(%a), custom_call_target="xla.sdy.GlobalToLocalShape", custom_call_has_side_effect=true
-  %call = f32[4] call(%global_to_local), to_apply=%xla.sdy.manual_computation_body, frontend_attributes={inlineable="xla_late"}
-  ROOT %local_to_global = f32[4] custom-call(%call), custom_call_target="xla.sdy.LocalToGlobalShape", custom_call_has_side_effect=true
+  ROOT %call = f32[4] call(%a), to_apply=%xla.sdy.manual_computation_body, frontend_attributes={inlineable="xla_late"}
 }
   )hlo";
 
