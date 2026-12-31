@@ -327,7 +327,7 @@ class PipelinedChunkedTransfer {
         next_chunk_(num_stages - 1),
         in_flight_stages_(num_stages) {
     DCHECK_GE(prefix_bytes_, 0);
-    DCHECK(is_h2d_ || (prefix_bytes_ == 0 && tail_pad_bytes_ == 0));
+    DCHECK(is_h2d_ || prefix_bytes_ == 0);
   }
 
   void Start(std::shared_ptr<PipelinedChunkedTransfer> self, int num_stages) {
@@ -644,7 +644,7 @@ void RunPipelinedChunkedTransfer(
       num_planes * (DeviceChunkOffsetBytes(*plan, is_h2d, last_chunk) +
                     DeviceChunkSizeBytes(*plan, is_h2d, last_chunk));
   CHECK_GE(total_device_bytes, tiled_bytes);
-  const size_t tail_pad_bytes = is_h2d ? total_device_bytes - tiled_bytes : 0;
+  const size_t tail_pad_bytes = total_device_bytes - tiled_bytes;
   // Record total linearized/delinearized bytes up front when the chunked
   // transfer is scheduled.
   client->raw_client()->RecordLinearizeBytes(
@@ -1238,7 +1238,8 @@ absl::StatusOr<DeviceAssignment> CommonPjRtClient::GetDefaultDeviceAssignment(
 
 absl::StatusOr<DeviceAssignment> CommonPjRtClient::GetDefaultDeviceAssignment(
     int num_replicas, std::optional<int> num_replicas_per_slice,
-    int num_partitions, const MultiSliceConfig* multi_slice_config) const {
+    int num_partitions,
+    const MultiSliceConfigInterface* multi_slice_config) const {
   ABSL_ASSIGN_OR_RETURN(auto* topology, GetTopologyDescription());
   return topology->GetDefaultDeviceAssignment(
       process_index(), num_replicas, num_replicas_per_slice, num_partitions,
@@ -1455,7 +1456,7 @@ absl::Status CommonPjRtClient::ResolveAddressableDevices(
     std::vector<PjRtDevice*>& addressable_devices,
     std::shared_ptr<DeviceAssignment>& device_assignment,
     const LoadOptions& load_options) {
-  const MultiSliceConfig* multi_slice_config =
+  const MultiSliceConfigInterface* multi_slice_config =
       load_options.multi_slice_config != nullptr
           ? load_options.multi_slice_config
           : compile_options.multi_slice_config.get();
@@ -2522,6 +2523,13 @@ CommonPjRtClient::CreateAliasBuffer(const Shape& shape,
         xla::CommonPjRtBuffer::ScopedHold hold =
             common_buffer->GetBufferWithHold(
                 xla::CommonPjRtBuffer::ScopedHold::kDonation);
+        if (!hold.ok()) {
+          absl::Status status = hold.status();
+          definition_event_promise.SetError(status);
+          PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+              std::move(buffer_promise), status);
+          return status;
+        }
         auto device_event_or = hold.buffer()->GetDefinitionEvent(memory_space);
         if (!device_event_or.ok()) {
           auto status = device_event_or.status();
@@ -2663,6 +2671,13 @@ CommonPjRtClient::BufferFromHostBuffer(
   ABSL_ASSIGN_OR_RETURN(
       std::tie(definition_event_promise, definition_event),
       CreateLinkedEventPromise(memory_space, "BufferFromHostBuffer"));
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> output_buffer =
+      DefineBuffer(shared_device_shape, memory_space, raw_buffer,
+                   {std::move(definition_event)});
+  if (!output_buffer.ok()) {
+    definition_event_promise.SetError(output_buffer.status());
+    return output_buffer.status();
+  }
   auto events = hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
   hold.ConfirmDonation();
 
@@ -2682,10 +2697,7 @@ CommonPjRtClient::BufferFromHostBuffer(
           definition_event_promise.SetError(definition_event.status());
         }
       });
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtBuffer> output_buffer,
-                   DefineBuffer(shared_device_shape, memory_space, raw_buffer,
-                                {std::move(definition_event)}));
-  return output_buffer;
+  return *std::move(output_buffer);
 }
 
 absl::StatusOr<int64_t> CommonPjRtClient::GetOnDeviceBytesCount(
@@ -2806,16 +2818,16 @@ Future<> CommonPjRtRawBufferImpl::CopyRawDeviceToHost(void* dst, int64_t offset,
 
 void CommonPjRtRawBufferImpl::ScheduleCopyTo(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    PjRtRawBufferRef dst_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
   if (auto* dst_swap = dst_raw_buffer->down_cast<SwapRawBuffer>();
       dst_swap != nullptr) {
     dst_swap->ScheduleCopyFrom(
-        std::move(transfer_dependency_events), tsl::FormRef(this),
-        std::move(definition_event_promise), std::move(src_usage_event_promise),
-        std::move(allocation_event));
+        std::move(transfer_dependency_events), std::move(control_deps),
+        tsl::FormRef(this), std::move(definition_event_promise),
+        std::move(src_usage_event_promise), std::move(allocation_event));
     return;
   }
   PjRtDeviceEventSpan events_span(transfer_dependency_events);
@@ -2823,8 +2835,7 @@ void CommonPjRtRawBufferImpl::ScheduleCopyTo(
       absl::down_cast<CommonPjRtClient*>(memory_space()->client());
   AsyncWorkRunner* async_work_runner = client->async_work_runner();
 
-  xla::ExecuteWhenReady(
-      events_span, async_work_runner,
+  ScopedLauncher launcher(
       [src_raw_buffer = tsl::FormRef(this),
        dst_raw_buffer = std::move(dst_raw_buffer),
        definition_event_promise = std::move(definition_event_promise),
@@ -2845,7 +2856,10 @@ void CommonPjRtRawBufferImpl::ScheduleCopyTo(
         src_raw_buffer->CopyTo(
             std::move(dst_raw_buffer), std::move(definition_event_promise),
             std::move(src_usage_event_promise), std::move(allocation_event));
-      });
+      },
+      async_work_runner);
+  launcher.AddDependency(events_span);
+  launcher.AddDependency(control_deps);
 }
 
 namespace {
@@ -3220,7 +3234,8 @@ template <typename ChunkT>
 std::optional<absl::StatusOr<PjRtDeviceEventRef>> TryBatchedSliceDma(
     const CommonPjRtClient& client, const PjRtRawBufferInterface& host_buffer,
     int64_t chunk_size, PjRtRawBufferInterface& device_buffer,
-    absl::Span<const ChunkT> chunks, PjRtDeviceEventRefVector dependencies) {
+    absl::Span<const ChunkT> chunks, PjRtDeviceEventRefVector dependencies,
+    PjRtDeviceEventRefVector control_deps) {
   auto* common_device = device_buffer.down_cast<CommonPjRtRawBufferImpl>();
   if (common_device == nullptr ||
       ShouldStageSliceHostBuffer(client, host_buffer, chunk_size)) {
@@ -3229,24 +3244,25 @@ std::optional<absl::StatusOr<PjRtDeviceEventRef>> TryBatchedSliceDma(
   if constexpr (std::is_same_v<ChunkT,
                                CommonPjRtRawBufferImpl::HostToDeviceChunk>) {
     return common_device->CopyChunksFromHostToDeviceAndReturnEvent(
-        chunks, std::move(dependencies));
+        chunks, std::move(dependencies), std::move(control_deps));
   } else {
     return common_device->CopyChunksFromDeviceToHostAndReturnEvent(
-        chunks, std::move(dependencies));
+        chunks, std::move(dependencies), std::move(control_deps));
   }
 }
 
 // Schedules a non-empty H2D or D2H slice transfer between `host_raw_buffer` and
 // `device_raw_buffer`, using `TryBatchedSliceDma` eagerly when the host buffer
 // is already ready and otherwise deferring until `transfer_dependency_events`
-// complete (retrying batched DMA before falling back to per-chunk `CopyRaw*`).
+// and `control_deps` complete (retrying batched DMA before falling back to
+// per-chunk `CopyRaw*`). Errors in `control_deps` are ignored.
 template <typename ChunkT>
 void ScheduleDeviceSliceTransfer(
     CommonPjRtClient* client,
     PjRtDeviceEventRefVector transfer_dependency_events,
-    const StridedGather& gather, PjRtRawBufferRef host_raw_buffer,
-    PjRtRawBufferRef device_raw_buffer, bool host_is_strided,
-    PjRtDeviceEventPromiseRef definition_event_promise,
+    PjRtDeviceEventRefVector control_deps, const StridedGather& gather,
+    PjRtRawBufferRef host_raw_buffer, PjRtRawBufferRef device_raw_buffer,
+    bool host_is_strided, PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
   constexpr bool kIsH2d =
@@ -3268,7 +3284,8 @@ void ScheduleDeviceSliceTransfer(
     if (std::optional<absl::StatusOr<PjRtDeviceEventRef>> maybe_event =
             TryBatchedSliceDma<ChunkT>(*client, *host_raw_buffer,
                                        gather.chunk_size(), *device_raw_buffer,
-                                       *chunks, transfer_dependency_events);
+                                       *chunks, transfer_dependency_events,
+                                       control_deps);
         maybe_event.has_value()) {
       internal::SignalAllocationEventWhenReady(
           client->async_work_runner(), maybe_event->status(),
@@ -3300,16 +3317,16 @@ void ScheduleDeviceSliceTransfer(
     common_device->MaterializeAllocationEvent();
   }
 
-  xla::ExecuteWhenReady(
-      PjRtDeviceEventSpan(transfer_dependency_events),
-      client->async_work_runner(),
+  PjRtDeviceEventSpan deps_span(transfer_dependency_events);
+  ScopedLauncher launcher(
       [client, host_raw_buffer = std::move(host_raw_buffer),
        device_raw_buffer = std::move(device_raw_buffer), gather,
        host_is_strided, prebuilt_chunks = std::move(prebuilt_chunks),
        definition_event_promise = std::move(definition_event_promise),
        src_usage_event_promise = std::move(src_usage_event_promise),
        allocation_event = std::move(allocation_event),
-       transfer_dependency_events = transfer_dependency_events]() mutable {
+       transfer_dependency_events =
+           std::move(transfer_dependency_events)]() mutable {
         if (absl::Status status = xla::GetErrors(transfer_dependency_events);
             !status.ok()) {
           NotifySliceError(definition_event_promise, src_usage_event_promise,
@@ -3335,7 +3352,8 @@ void ScheduleDeviceSliceTransfer(
         if (!already_tried_batched) {
           maybe_event = TryBatchedSliceDma<ChunkT>(
               *client, *host_raw_buffer, gather.chunk_size(),
-              *device_raw_buffer, *prebuilt_chunks, /*dependencies=*/{});
+              *device_raw_buffer, *prebuilt_chunks, /*dependencies=*/{},
+              /*control_deps=*/{});
         }
         absl::StatusOr<PjRtDeviceEventRef> transfer_event =
             maybe_event.has_value()
@@ -3367,17 +3385,20 @@ void ScheduleDeviceSliceTransfer(
               std::move(device_raw_buffer), std::move(src_usage_event_promise),
               std::move(definition_event_promise));
         }
-      });
+      },
+      client->async_work_runner());
+  launcher.AddDependency(deps_span);
+  launcher.AddDependency(control_deps);
 }
 
 // Validates and asynchronously schedules a slice gather or scatter once
-// `transfer_dependency_events` (and any required host allocation events) are
-// ready.
+// `transfer_dependency_events`, `control_deps`, and any required host
+// allocation events are ready. Errors in `control_deps` are ignored.
 void ScheduleSliceTransfer(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
-    PjRtRawBufferRef dst_raw_buffer, SliceTransferKind kind,
-    PjRtDeviceEventPromiseRef definition_event_promise,
+    PjRtDeviceEventRefVector control_deps, const StridedGather& gather,
+    PjRtRawBufferRef src_raw_buffer, PjRtRawBufferRef dst_raw_buffer,
+    SliceTransferKind kind, PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
   const absl::string_view op_name = kind == SliceTransferKind::kScatter
@@ -3415,8 +3436,8 @@ void ScheduleSliceTransfer(
   }
   if (gather.num_chunks() > 0 && !dst_is_host) {
     ScheduleDeviceSliceTransfer<CommonPjRtRawBufferImpl::HostToDeviceChunk>(
-        client, std::move(transfer_dependency_events), gather,
-        std::move(src_raw_buffer), std::move(dst_raw_buffer),
+        client, std::move(transfer_dependency_events), std::move(control_deps),
+        gather, std::move(src_raw_buffer), std::move(dst_raw_buffer),
         /*host_is_strided=*/kind == SliceTransferKind::kGather,
         std::move(definition_event_promise), std::move(src_usage_event_promise),
         std::move(allocation_event));
@@ -3424,8 +3445,8 @@ void ScheduleSliceTransfer(
   }
   if (gather.num_chunks() > 0 && !src_is_host) {
     ScheduleDeviceSliceTransfer<CommonPjRtRawBufferImpl::DeviceToHostChunk>(
-        client, std::move(transfer_dependency_events), gather,
-        std::move(dst_raw_buffer), std::move(src_raw_buffer),
+        client, std::move(transfer_dependency_events), std::move(control_deps),
+        gather, std::move(dst_raw_buffer), std::move(src_raw_buffer),
         /*host_is_strided=*/kind == SliceTransferKind::kScatter,
         std::move(definition_event_promise), std::move(src_usage_event_promise),
         std::move(allocation_event));
@@ -3441,15 +3462,15 @@ void ScheduleSliceTransfer(
                                transfer_dependency_events);
   }
 
-  xla::ExecuteWhenReady(
-      PjRtDeviceEventSpan(transfer_dependency_events),
-      client->async_work_runner(),
+  PjRtDeviceEventSpan deps_span(transfer_dependency_events);
+  ScopedLauncher launcher(
       [client, src_raw_buffer = std::move(src_raw_buffer),
        dst_raw_buffer = std::move(dst_raw_buffer), gather, kind,
        definition_event_promise = std::move(definition_event_promise),
        src_usage_event_promise = std::move(src_usage_event_promise),
        allocation_event = std::move(allocation_event),
-       transfer_dependency_events = transfer_dependency_events]() mutable {
+       transfer_dependency_events =
+           std::move(transfer_dependency_events)]() mutable {
         if (absl::Status status = xla::GetErrors(transfer_dependency_events);
             !status.ok()) {
           NotifySliceError(definition_event_promise, src_usage_event_promise,
@@ -3474,7 +3495,10 @@ void ScheduleSliceTransfer(
         if (definition_event_promise) {
           definition_event_promise.SetReady();
         }
-      });
+      },
+      client->async_work_runner());
+  launcher.AddDependency(deps_span);
+  launcher.AddDependency(control_deps);
 }
 
 }  // namespace
@@ -3486,21 +3510,23 @@ void CommonPjRtRawBufferImpl::ScheduleCopySliceTo(
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
   ScheduleSliceTransfer(
-      std::move(transfer_dependency_events), gather, tsl::FormRef(this),
-      std::move(dst_raw_buffer), SliceTransferKind::kGather,
+      std::move(transfer_dependency_events), /*control_deps=*/{}, gather,
+      tsl::FormRef(this), std::move(dst_raw_buffer), SliceTransferKind::kGather,
       std::move(definition_event_promise), std::move(src_usage_event_promise),
       std::move(allocation_event));
 }
 
 void CommonPjRtRawBufferImpl::ScheduleUpdateSlice(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, const StridedGather& gather,
+    PjRtRawBufferRef src_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise) {
   ScheduleSliceTransfer(
-      std::move(transfer_dependency_events), gather, std::move(src_raw_buffer),
-      tsl::FormRef(this), SliceTransferKind::kScatter,
-      std::move(definition_event_promise), std::move(src_usage_event_promise),
+      std::move(transfer_dependency_events), std::move(control_deps), gather,
+      std::move(src_raw_buffer), tsl::FormRef(this),
+      SliceTransferKind::kScatter, std::move(definition_event_promise),
+      std::move(src_usage_event_promise),
       /*allocation_event=*/{});
 }
 
@@ -3807,7 +3833,7 @@ absl::Status CommonPjRtClient::PrepareArguments(
           donated_buffer_stats.emplace_back(std::make_pair(i, on_device_size));
         }
         for (const auto& ev : device_buffer->usage_events()) {
-          if (ev.ptr().state() == PJRT_DeviceEvent_State_Ready) {
+          if (ev.ptr().state() != PJRT_DeviceEvent_State_Unavailable) {
             continue;
           }
           if (control_deps_seen.insert(ev.ptr().ToC().device_event).second) {
@@ -5872,6 +5898,20 @@ static std::optional<std::string> GetCurrentCopyDebugInfo(
   return std::nullopt;
 }
 
+// Formats the initial tracked event description for a copy handle, attaching
+// `debug_info` when present.
+static std::string FormatCopyHandleEvent(
+    const CommonPjRtClient& client, absl::string_view handle_name,
+    const std::optional<std::string>& debug_info) {
+  if (!client.event_tracking_enabled()) {
+    return "";
+  }
+  if (debug_info.has_value()) {
+    return absl::StrCat(handle_name, " Op:", *debug_info);
+  }
+  return std::string(handle_name);
+}
+
 static uint64_t NextCopyTransferId() {
   static std::atomic<uint64_t> start_transfer_id = []() {
     absl::BitGen bits;
@@ -5891,14 +5931,13 @@ static void RecordCopyTransferEvents(
   const uint64_t transfer_id = NextCopyTransferId();
   const std::string op_suffix =
       absl::StrCat(" Op:", GetCurrentCopyDebugInfo(client).value_or(""));
-  client.AppendDescriptionToEvent(
+  client.SetEventDescription(
       dst_memory_space, dst_definition_event_promise.event(),
-      absl::StrCat(" CrossDeviceSink: ", transfer_id, op_suffix),
-      /*waiters=*/{});
-  client.AppendDescriptionToEvent(
-      src_memory_space, src_usage_event_promise.event(),
-      absl::StrCat(" CrossDeviceSrc: ", transfer_id, op_suffix),
-      /*waiters=*/{});
+      absl::StrCat("CopyToMemorySpace CrossDeviceSink: ", transfer_id,
+                   op_suffix));
+  client.SetEventDescription(src_memory_space, src_usage_event_promise.event(),
+                             absl::StrCat("CopyToMemorySpace CrossDeviceSrc: ",
+                                          transfer_id, op_suffix));
 }
 
 // Allocates `dst_raw_buffer` if null, or validates its byte size when reusing a
@@ -5983,12 +6022,12 @@ static absl::Status AcquireCopySourceBuffer(
 static void PropagateNullRawBufferError(
     CommonPjRtClient* client, PjRtRawBufferRef dst_raw_buffer,
     PjRtDeviceEventRefVector dependency_events,
+    PjRtDeviceEventSpan control_deps,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     ::tsl::AsyncValueRef<bool> allocation_event) {
   PjRtDeviceEventSpan deps_span(dependency_events);
-  xla::ExecuteWhenReady(
-      deps_span, client->async_work_runner(),
+  ScopedLauncher launcher(
       [dst_raw_buffer = std::move(dst_raw_buffer),
        dependency_events = std::move(dependency_events),
        definition_event_promise = std::move(definition_event_promise),
@@ -6012,7 +6051,10 @@ static void PropagateNullRawBufferError(
         set_error(absl::InternalError(
             "raw_buffer is nullptr for copy but no dependency events were "
             "errors."));
-      });
+      },
+      client->async_work_runner());
+  launcher.AddDependency(deps_span);
+  launcher.AddDependency(control_deps);
 }
 
 static absl::Status CommonCopyToMemorySpace(
@@ -6023,6 +6065,7 @@ static absl::Status CommonCopyToMemorySpace(
     PjRtRawBufferRef& src_raw_buffer, PjRtRawBufferRef& dst_raw_buffer,
     std::unique_ptr<PjRtBuffer>& dst_buffer,
     PjRtDeviceEventRefVector& definition_events,
+    PjRtDeviceEventSpan control_deps,
     ::tsl::AsyncValueRef<bool>& allocation_event) {
   CommonPjRtClient* const src_client =
       absl::down_cast<CommonPjRtClient*>(src_buffer->client());
@@ -6065,8 +6108,8 @@ static absl::Status CommonCopyToMemorySpace(
   if (!src_raw_buffer) {
     PropagateNullRawBufferError(
         src_client, std::move(dst_raw_buffer), std::move(definition_events),
-        std::move(definition_event_promise), std::move(src_usage_event_promise),
-        std::move(allocation_event));
+        control_deps, std::move(definition_event_promise),
+        std::move(src_usage_event_promise), std::move(allocation_event));
   }
 
   return absl::OkStatus();
@@ -6092,13 +6135,54 @@ CommonPjRtBufferImpl::CopyFromCpuToMemorySpace(
   PjRtRawBufferRef dst_raw_buffer;
   std::unique_ptr<PjRtBuffer> dst_buffer;
   PjRtDeviceEventRefVector definition_events;
-  if (donated_dst != nullptr) {
+  PjRtDeviceEventRefVector control_deps;
+  ::tsl::AsyncValueRef<bool> allocation_event;
+  auto shared_dst_shape =
+      std::make_shared<const xla::Shape>(std::move(dst_shape));
+  if (donated_dst == nullptr) {
+    ABSL_RETURN_IF_ERROR(CommonCopyToMemorySpace(
+        this, dst_memory_space, shared_dst_shape, definition_event_promise,
+        src_usage_event_promise, src_raw_buffer, dst_raw_buffer, dst_buffer,
+        definition_events, /*control_deps=*/{}, allocation_event));
+  } else {
+    if (donated_dst == this) {
+      return absl::InvalidArgumentError(
+          "CopyFromCpuToMemorySpace donated destination cannot be the same "
+          "buffer as source.");
+    }
     auto* common_donated_dst = dynamic_cast<CommonPjRtBuffer*>(donated_dst);
     if (!common_donated_dst) {
       return absl::InvalidArgumentError(
           "CopyFromCpuToMemorySpace requires a donated buffer backed by "
           "CommonPjRtBuffer");
     }
+    if (common_donated_dst->memory_space() != dst_memory_space) {
+      return InvalidArgument(
+          "CopyFromCpuToMemorySpace donated destination memory space (%s) "
+          "does not match target memory space (%s)",
+          common_donated_dst->memory_space()->DebugString(),
+          dst_memory_space->DebugString());
+    }
+    const std::optional<std::string> debug_info =
+        GetCurrentCopyDebugInfo(*dst_client);
+    const uint64_t transfer_id = NextCopyTransferId();
+    // Acquire the source first so its kUsage hold is converted and released
+    // before taking the destination donation hold, avoiding an AB-BA hold
+    // deadlock with concurrent operations that donate `this` while reading
+    // `donated_dst`.
+    ABSL_RETURN_IF_ERROR(AcquireCopySourceBuffer(
+        this, dst_client,
+        src_client->event_tracking_enabled()
+            ? absl::StrCat("CopyToMemorySpace CrossDeviceSrc: ", transfer_id,
+                           " Op:", debug_info.value_or(""))
+            : std::string(),
+        src_raw_buffer, definition_events, src_usage_event_promise));
+    absl::Cleanup release_src_usage = [&] {
+      // Mark the unconsumed usage event ready so subsequent donations of the
+      // source buffer do not hang or inherit a destination error.
+      src_raw_buffer.reset();
+      src_usage_event_promise.SetReady();
+    };
     CommonPjRtBuffer::ScopedHold hold = common_donated_dst->GetBufferWithHold(
         CommonPjRtBuffer::ScopedHold::kDonation);
     if (!hold.ok()) {
@@ -6106,21 +6190,58 @@ CommonPjRtBufferImpl::CopyFromCpuToMemorySpace(
                              hold.status().ToString());
     }
     dst_raw_buffer = hold.buffer()->raw_buffer();
-    definition_events =
-        hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
+    if (dst_raw_buffer != nullptr && !dst_raw_buffer->is_mutable()) {
+      return InvalidArgument(
+          "Cannot donate immutable buffer to CopyFromCpuToMemorySpace");
+    }
+    const std::string sink_event_desc =
+        dst_client->event_tracking_enabled()
+            ? absl::StrCat("CopyToMemorySpace CrossDeviceSink: ", transfer_id,
+                           " Op:", debug_info.value_or(""))
+            : std::string();
+    if (dst_raw_buffer != nullptr) {
+      ABSL_RETURN_IF_ERROR(AllocateCopyDestinationBuffer(
+          dst_client, dst_memory_space, shared_dst_shape, sink_event_desc,
+          /*allocation_event=*/{}, definition_event_promise, dst_raw_buffer,
+          dst_buffer));
+    } else {
+      PjRtDeviceEventRef definition_event;
+      ABSL_ASSIGN_OR_RETURN(std::tie(definition_event_promise, definition_event),
+                       dst_client->CreateLinkedEventPromise(dst_memory_space,
+                                                            sink_event_desc));
+      absl::StatusOr<std::unique_ptr<PjRtBuffer>> defined_buffer =
+          dst_client->DefineBuffer(shared_dst_shape, dst_memory_space,
+                                   /*raw_buffer=*/{},
+                                   {std::move(definition_event)});
+      if (!defined_buffer.ok()) {
+        definition_event_promise.SetError(defined_buffer.status());
+        return defined_buffer.status();
+      }
+      dst_buffer = *std::move(defined_buffer);
+    }
+    PjRtDeviceEventRefVector dst_events =
+        hold.buffer()->GetDefinitionDeviceEvents();
+    if (definition_events.empty()) {
+      definition_events = std::move(dst_events);
+    } else {
+      ConsumeEvents(std::move(dst_events), [&](PjRtDeviceEventRef&& ev) {
+        definition_events.push_back(std::move(ev));
+      });
+    }
+    control_deps = hold.buffer()->GetPendingUsageDeviceEvents();
     hold.ConfirmDonation();
+    std::move(release_src_usage).Cancel();
+    if (!src_raw_buffer || !dst_raw_buffer) {
+      PropagateNullRawBufferError(
+          src_client, std::move(dst_raw_buffer), std::move(definition_events),
+          control_deps, std::move(definition_event_promise),
+          std::move(src_usage_event_promise), /*allocation_event=*/{});
+      return dst_buffer;
+    }
   }
-  ::tsl::AsyncValueRef<bool> allocation_event;
-  auto shared_dst_shape =
-      std::make_shared<const xla::Shape>(std::move(dst_shape));
-  ABSL_RETURN_IF_ERROR(CommonCopyToMemorySpace(
-      this, dst_memory_space, shared_dst_shape, definition_event_promise,
-      src_usage_event_promise, src_raw_buffer, dst_raw_buffer, dst_buffer,
-      definition_events, allocation_event));
-  if (src_raw_buffer) {
+  if (src_raw_buffer && dst_raw_buffer) {
     PjRtDeviceEventSpan deps_span(definition_events);
-    xla::ExecuteWhenReady(
-        deps_span, src_client->async_work_runner(),
+    ScopedLauncher launcher(
         [dst_raw_buffer = std::move(dst_raw_buffer),
          src_raw_buffer = std::move(src_raw_buffer), dst_client = dst_client,
          src_shape = on_device_shape(),
@@ -6177,7 +6298,10 @@ CommonPjRtBufferImpl::CopyFromCpuToMemorySpace(
                 " TransferToDevice ", {definition_event_promise.event()});
           }
           definition_event_promise.Set(*std::move(h2d_transfer_event));
-        });
+        },
+        src_client->async_work_runner());
+    launcher.AddDependency(deps_span);
+    launcher.AddDependency(control_deps);
   }
   return dst_buffer;
 }
@@ -6344,14 +6468,16 @@ static void ScheduleOrBypassCopyTo(
     PjRtRawBufferRef src_raw_buffer, PjRtRawBufferRef dst_raw_buffer,
     PjRtMemorySpace* dst_memory_space,
     PjRtDeviceEventRefVector definition_events,
+    PjRtDeviceEventRefVector control_deps,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     ::tsl::AsyncValueRef<bool> allocation_event) {
   if (src_raw_buffer != dst_raw_buffer ||
       src_raw_buffer->memory_space() != dst_memory_space) {
     src_raw_buffer->ScheduleCopyTo(
-        std::move(definition_events), std::move(dst_raw_buffer),
-        std::move(definition_event_promise), std::move(src_usage_event_promise),
+        std::move(definition_events), std::move(control_deps),
+        std::move(dst_raw_buffer), std::move(definition_event_promise),
+        std::move(src_usage_event_promise),
         ToAllocationCallback(std::move(allocation_event)));
     return;
   }
@@ -6360,10 +6486,7 @@ static void ScheduleOrBypassCopyTo(
     allocation_event.SetStateConcrete();
   }
   PjRtDeviceEventSpan deps_span(definition_events);
-  xla::ExecuteWhenReady(
-      deps_span,
-      absl::down_cast<CommonPjRtClient*>(dst_memory_space->client())
-          ->async_work_runner(),
+  ScopedLauncher launcher(
       [definition_event_promise = std::move(definition_event_promise),
        src_usage_event_promise = std::move(src_usage_event_promise),
        definition_events = std::move(definition_events)]() mutable {
@@ -6375,7 +6498,25 @@ static void ScheduleOrBypassCopyTo(
         }
         definition_event_promise.SetReady();
         src_usage_event_promise.SetReady();
-      });
+      },
+      absl::down_cast<CommonPjRtClient*>(dst_memory_space->client())
+          ->async_work_runner());
+  launcher.AddDependency(deps_span);
+  launcher.AddDependency(control_deps);
+}
+
+// Appends non-null events from `src_events` to `out`, skipping
+// `self_usage_event` when non-null so a source donated into its own
+// `CopyDestination` does not wait on itself.
+static void AppendDestinationEvents(PjRtDeviceEventRefVector& out,
+                                    PjRtDeviceEventRefVector src_events,
+                                    const void* self_usage_event) {
+  ConsumeEvents(std::move(src_events), [&](PjRtDeviceEventRef&& ev) {
+    if (ev && (self_usage_event == nullptr ||
+               ev.ptr().ToC().device_event != self_usage_event)) {
+      out.push_back(std::move(ev));
+    }
+  });
 }
 
 CommonPjRtClient::CopyDestination& CommonPjRtClient::CopyDestination::operator=(
@@ -6391,6 +6532,7 @@ CommonPjRtClient::CopyDestination& CommonPjRtClient::CopyDestination::operator=(
   memory_space_ = std::exchange(other.memory_space_, nullptr);
   raw_buffer_ = std::move(other.raw_buffer_);
   dependency_events_ = std::move(other.dependency_events_);
+  control_deps_ = std::move(other.control_deps_);
   definition_event_promise_ = std::move(other.definition_event_promise_);
   allocation_event_ = std::move(other.allocation_event_);
   return *this;
@@ -6409,16 +6551,21 @@ void CommonPjRtClient::CopyDestination::SetError(absl::Status error) && {
   tsl::AsyncValueRef<bool> allocation_event = std::move(allocation_event_);
   PjRtDeviceEventPromiseRef promise = std::move(definition_event_promise_);
   PjRtDeviceEventRefVector dependency_events = std::move(dependency_events_);
+  PjRtDeviceEventRefVector control_deps = std::move(control_deps_);
   PjRtRawBufferRef raw_buffer = std::move(raw_buffer_);
   memory_space_ = nullptr;
   on_device_shape_.reset();
   if (allocation_event) {
     allocation_event.SetError(error);
   }
-  if (raw_buffer != nullptr && !dependency_events.empty()) {
-    raw_buffer.release()->DecrefAfter(std::move(dependency_events));
-  } else {
-    raw_buffer.reset();
+  if (raw_buffer != nullptr) {
+    AppendDestinationEvents(dependency_events, std::move(control_deps),
+                            /*self_usage_event=*/nullptr);
+    if (!dependency_events.empty()) {
+      raw_buffer.release()->DecrefAfter(std::move(dependency_events));
+    } else {
+      raw_buffer.reset();
+    }
   }
   promise.SetError(std::move(error));
 }
@@ -6453,20 +6600,6 @@ CommonPjRtClient::CopySource& CommonPjRtClient::CopySource::operator=(
 
 CommonPjRtClient::CopySource::~CopySource() { Reset(); }
 
-// Appends `dst_events` to `definition_events`, skipping `self_usage_event`
-// when non-null so a source donated into its own `CopyDestination` does not
-// wait on itself.
-static void AppendDestinationEvents(PjRtDeviceEventRefVector& definition_events,
-                                    PjRtDeviceEventRefVector dst_events,
-                                    const void* self_usage_event) {
-  ConsumeEvents(std::move(dst_events), [&](PjRtDeviceEventRef&& ev) {
-    if (ev && (self_usage_event == nullptr ||
-               ev.ptr().ToC().device_event != self_usage_event)) {
-      definition_events.push_back(std::move(ev));
-    }
-  });
-}
-
 void CommonPjRtClient::CopySource::CopyTo(CopyDestination dst) && {
   CHECK(usage_event_promise_);
   CHECK(dst.definition_event_promise_);
@@ -6495,18 +6628,20 @@ void CommonPjRtClient::CopySource::CopyTo(CopyDestination dst) && {
       RecordCopyTransferEvents(*client, src.memory_space_,
                                src.usage_event_promise_, dst_memory_space,
                                dst.definition_event_promise_);
-      if (!dst.dependency_events_.empty()) {
-        AppendDestinationEvents(
-            src.definition_events_, std::move(dst.dependency_events_),
-            src.usage_event_promise_.event().ToC().device_event);
-      }
+      AppendDestinationEvents(src.definition_events_,
+                              std::move(dst.dependency_events_),
+                              /*self_usage_event=*/nullptr);
+      PjRtDeviceEventRefVector control_deps;
+      AppendDestinationEvents(
+          control_deps, std::move(dst.control_deps_),
+          src.usage_event_promise_.event().ToC().device_event);
       dst.memory_space_ = nullptr;
       dst.on_device_shape_.reset();
-      PropagateNullRawBufferError(client, std::move(dst.raw_buffer_),
-                                  std::move(src.definition_events_),
-                                  std::move(dst.definition_event_promise_),
-                                  std::move(src.usage_event_promise_),
-                                  std::move(dst.allocation_event_));
+      PropagateNullRawBufferError(
+          client, std::move(dst.raw_buffer_), std::move(src.definition_events_),
+          control_deps, std::move(dst.definition_event_promise_),
+          std::move(src.usage_event_promise_),
+          std::move(dst.allocation_event_));
       return absl::OkStatus();
     }
     if (dst.on_device_shape_.get() != src.on_device_shape_.get() &&
@@ -6533,17 +6668,19 @@ void CommonPjRtClient::CopySource::CopyTo(CopyDestination dst) && {
     RecordCopyTransferEvents(*client, src.memory_space_,
                              src.usage_event_promise_, dst_memory_space,
                              dst.definition_event_promise_);
-    if (!dst.dependency_events_.empty()) {
-      AppendDestinationEvents(
-          src.definition_events_, std::move(dst.dependency_events_),
-          src.usage_event_promise_.event().ToC().device_event);
-    }
+    AppendDestinationEvents(src.definition_events_,
+                            std::move(dst.dependency_events_),
+                            /*self_usage_event=*/nullptr);
+    PjRtDeviceEventRefVector control_deps;
+    AppendDestinationEvents(
+        control_deps, std::move(dst.control_deps_),
+        src.usage_event_promise_.event().ToC().device_event);
     dst.memory_space_ = nullptr;
     dst.on_device_shape_.reset();
     ScheduleOrBypassCopyTo(
         std::move(src.raw_buffer_), std::move(dst.raw_buffer_),
         dst_memory_space, std::move(src.definition_events_),
-        std::move(dst.definition_event_promise_),
+        std::move(control_deps), std::move(dst.definition_event_promise_),
         std::move(src.usage_event_promise_), std::move(dst.allocation_event_));
     return absl::OkStatus();
   }();
@@ -6611,23 +6748,24 @@ CommonPjRtClient::CreateCopyDestination(
           "Cannot donate immutable buffer to CreateCopyDestination");
     }
   }
+  const std::optional<std::string> debug_info = GetCurrentCopyDebugInfo(*this);
   tsl::AsyncValueRef<bool> allocation_event =
       dst_raw_buffer == nullptr
-          ? CreateAllocationEventForTransfers(memory_space,
-                                              GetCurrentCopyDebugInfo(*this))
+          ? CreateAllocationEventForTransfers(memory_space, debug_info)
           : tsl::AsyncValueRef<bool>();
   PjRtDeviceEventPromiseRef definition_event_promise;
   std::unique_ptr<PjRtBuffer> dst_buffer;
   ABSL_RETURN_IF_ERROR(AllocateCopyDestinationBuffer(
       this, memory_space, on_device_shape,
-      event_tracking_enabled() ? "CopyToMemorySpace" : "", allocation_event,
-      definition_event_promise, dst_raw_buffer, dst_buffer));
-  return std::make_pair(std::move(dst_buffer),
-                        CopyDestination(std::move(on_device_shape),
-                                        memory_space, std::move(dst_raw_buffer),
-                                        /*dependency_events=*/{},
-                                        std::move(definition_event_promise),
-                                        std::move(allocation_event)));
+      FormatCopyHandleEvent(*this, "CopyDestination", debug_info),
+      allocation_event, definition_event_promise, dst_raw_buffer, dst_buffer));
+  return std::make_pair(
+      std::move(dst_buffer),
+      CopyDestination(std::move(on_device_shape), memory_space,
+                      std::move(dst_raw_buffer),
+                      /*dependency_events=*/{},
+                      /*control_deps=*/{}, std::move(definition_event_promise),
+                      std::move(allocation_event)));
 }
 
 absl::StatusOr<
@@ -6651,8 +6789,8 @@ CommonPjRtClient::CreateCopyDestination(
     return InvalidArgument(
         "Cannot donate immutable buffer to CreateCopyDestination");
   }
-  const absl::string_view event_desc =
-      event_tracking_enabled() ? "CopyToMemorySpace" : "";
+  const std::string event_desc = FormatCopyHandleEvent(
+      *this, "CopyDestination", GetCurrentCopyDebugInfo(*this));
   PjRtDeviceEventPromiseRef definition_event_promise;
   std::unique_ptr<PjRtBuffer> dst_buffer;
   if (dst_raw_buffer != nullptr) {
@@ -6674,12 +6812,15 @@ CommonPjRtClient::CreateCopyDestination(
     dst_buffer = *std::move(buffer_or);
   }
   PjRtDeviceEventRefVector dependency_events =
-      hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
+      hold.buffer()->GetDefinitionDeviceEvents();
+  PjRtDeviceEventRefVector control_deps =
+      hold.buffer()->GetPendingUsageDeviceEvents();
   hold.ConfirmDonation();
   return std::make_pair(
       std::move(dst_buffer),
       CopyDestination(std::move(on_device_shape), memory_space,
                       std::move(dst_raw_buffer), std::move(dependency_events),
+                      std::move(control_deps),
                       std::move(definition_event_promise),
                       /*allocation_event=*/{}));
 }
@@ -6692,7 +6833,8 @@ CommonPjRtBufferImpl::CreateCopySource() {
   PjRtDeviceEventPromiseRef src_usage_event_promise;
   ABSL_RETURN_IF_ERROR(AcquireCopySourceBuffer(
       this, client(),
-      client()->event_tracking_enabled() ? "CopyToMemorySpace" : "",
+      FormatCopyHandleEvent(*client(), "CopySource",
+                            GetCurrentCopyDebugInfo(*client())),
       src_raw_buffer, definition_events, src_usage_event_promise));
   return CommonPjRtClient::CopySource(
       on_device_shape_, memory_space(), std::move(src_raw_buffer),
@@ -6740,26 +6882,18 @@ CommonPjRtBufferImpl::DirectCopyToMemorySpace(PjRtBuffer* donated_dst) {
   }
 
   // Fast path for self-donation: if donating the buffer to itself on the same
-  // memory space, transfer ownership directly without any hardware copy.
+  // memory space, transfer ownership directly without any hardware copy,
+  // keeping usage events separate from definition events so a failed prior
+  // reader cannot poison the returned buffer.
   if (this == common_donated_dst && memory_space() == dst_memory_space) {
-    CommonPjRtBuffer::ScopedHold hold = common_donated_dst->GetBufferWithHold(
-        CommonPjRtBuffer::ScopedHold::kDonation);
-    if (!hold.ok()) {
+    absl::StatusOr<std::unique_ptr<AbstractTrackedDeviceBuffer>>
+        tracked_buffer = DonateTrackedBuffer();
+    if (!tracked_buffer.ok()) {
       return InvalidArgument("Invalid buffer passed to CopyToMemorySpace: %s",
-                             hold.status().ToString());
+                             tracked_buffer.status().ToString());
     }
-    PjRtRawBufferRef raw_buffer = hold.buffer()->raw_buffer();
-    PjRtDeviceEventRefVector definition_events =
-        hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
-    hold.ConfirmDonation();
-
-    absl::InlinedVector<PjRtDeviceEventRef, 2> inlined_events;
-    ConsumeEvents(std::move(definition_events), [&](PjRtDeviceEventRef&& ev) {
-      inlined_events.push_back(std::move(ev));
-    });
-    return client()->DefineBuffer(on_device_shape_, dst_memory_space,
-                                  std::move(raw_buffer),
-                                  std::move(inlined_events));
+    return std::make_unique<CommonPjRtBufferImpl>(
+        on_device_shape_, *std::move(tracked_buffer), dst_memory_space);
   }
 
   ABSL_ASSIGN_OR_RETURN(CommonPjRtClient::CopySource src, CreateCopySource());
@@ -6812,7 +6946,7 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::CopySlice(
   ABSL_RETURN_IF_ERROR(CommonCopyToMemorySpace(
       this, dst_memory_space, shared_dst_shape, definition_event_promise,
       src_usage_event_promise, src_raw_buffer, dst_raw_buffer, dst_buffer,
-      definition_events, allocation_event));
+      definition_events, /*control_deps=*/{}, allocation_event));
   if (src_raw_buffer) {
     src_raw_buffer->ScheduleCopySliceTo(
         std::move(definition_events), gather, std::move(dst_raw_buffer),
@@ -6864,7 +6998,9 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::UpdateSlice(
   }
   PjRtRawBufferRef dst_raw_buffer = hold.buffer()->raw_buffer();
   PjRtDeviceEventRefVector definition_events =
-      hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
+      hold.buffer()->GetDefinitionDeviceEvents();
+  PjRtDeviceEventRefVector control_deps =
+      hold.buffer()->GetPendingUsageDeviceEvents();
 
   PjRtDeviceEventPromiseRef definition_event_promise;
   PjRtDeviceEventPromiseRef src_usage_event_promise;
@@ -6875,7 +7011,7 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::UpdateSlice(
   ABSL_RETURN_IF_ERROR(CommonCopyToMemorySpace(
       common_slice, memory_space(), on_device_shape_, definition_event_promise,
       src_usage_event_promise, src_raw_buffer, dst_raw_buffer, dst_buffer,
-      definition_events, allocation_event));
+      definition_events, control_deps, allocation_event));
 
   hold.ConfirmDonation();
 
@@ -6883,10 +7019,10 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::UpdateSlice(
     if (allocation_event) {
       allocation_event.SetStateConcrete();
     }
-    dst_raw_buffer->ScheduleUpdateSlice(std::move(definition_events), gather,
-                                        std::move(src_raw_buffer),
-                                        std::move(definition_event_promise),
-                                        std::move(src_usage_event_promise));
+    dst_raw_buffer->ScheduleUpdateSlice(
+        std::move(definition_events), std::move(control_deps), gather,
+        std::move(src_raw_buffer), std::move(definition_event_promise),
+        std::move(src_usage_event_promise));
   }
   return dst_buffer;
 }
@@ -7170,15 +7306,35 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
     return absl::UnimplementedError(
         "AcquireExternalReference is not supported for swap memory space.");
   }
-  ScopedHold hold = GetBufferWithHold(ScopedHold::kExternalReference);
+  // Snapshot `raw_buffer` and `definition_events` under `mu_` because
+  // `ReleaseBuffer()` does not wait for `kExternalReference` holds.
+  ScopedHold hold(this, ScopedHold::kExternalReference);
+  PjRtRawBufferRef raw_buffer;
+  absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events;
+  {
+    absl::MutexLock lock(mu_);
+
+    WaitForOutstandingDonationHold();
+    AcquireHoldLocked(&hold);
+    if (hold.ok()) {
+      raw_buffer = hold.buffer()->raw_buffer();
+      absl::Span<const PjRtDeviceEventRef> events =
+          hold.buffer()->definition_events();
+      definition_events.assign(events.begin(), events.end());
+    }
+  }
   ABSL_RETURN_IF_ERROR(hold.status());
 
   class ScopedHoldAsExternalReference : public ExternalReference {
    public:
-    explicit ScopedHoldAsExternalReference(ScopedHold hold,
-                                           PjRtRawBufferRef raw_buffer)
+    ScopedHoldAsExternalReference(
+        ScopedHold hold, PjRtRawBufferRef raw_buffer,
+        absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events,
+        PjRtMemorySpace* memory_space)
         : external_reference_(std::move(hold)),
-          raw_buffer_(std::move(raw_buffer)) {
+          raw_buffer_(std::move(raw_buffer)),
+          definition_events_(std::move(definition_events)),
+          memory_space_(memory_space) {
       CHECK(external_reference_.type() == ScopedHold::kExternalReference);
       if (!raw_buffer_) {
         data_ptr_ = nullptr;
@@ -7188,8 +7344,16 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
     }
 
     absl::Status WaitUntilBufferReadyOnStream(std::intptr_t stream) override {
-      return external_reference_.buffer()->WaitUntilBufferReadyOnStream(
-          raw_buffer_->memory_space(), stream);
+      auto* client =
+          absl::down_cast<CommonPjRtClient*>(memory_space_->client());
+      for (const PjRtDeviceEventRef& event : definition_events_) {
+        if (!event) {
+          continue;
+        }
+        ABSL_RETURN_IF_ERROR(client->raw_client()->WaitOnStream(
+            memory_space_->devices()[0]->local_device_id(), event, stream));
+      }
+      return absl::OkStatus();
     }
 
     ~ScopedHoldAsExternalReference() override = default;
@@ -7197,12 +7361,14 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
    private:
     ScopedHold external_reference_;
     PjRtRawBufferRef raw_buffer_;
+    absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events_;
+    PjRtMemorySpace* memory_space_;
   };
 
-  auto raw_buffer = hold.buffer()->raw_buffer();
   return std::unique_ptr<ExternalReference>(
-      std::make_unique<ScopedHoldAsExternalReference>(std::move(hold),
-                                                      std::move(raw_buffer)));
+      std::make_unique<ScopedHoldAsExternalReference>(
+          std::move(hold), std::move(raw_buffer), std::move(definition_events),
+          memory_space_));
 }
 
 Future<> CommonPjRtBufferImpl::CopyRawToHost(void* dst, int64_t offset,
@@ -7566,35 +7732,40 @@ CommonPjRtBufferImpl::DonateToExternalWrite(
   // done. Taking these events under the donation hold makes sure no new reader
   // is added afterwards. Errors on usage events are ignored so a failed reader
   // does not poison `writable` or the new buffer.
-  PjRtDeviceEventRefVector def_events;
-  absl::InlinedVector<PjRtDeviceEventRef, 2> new_definition_events;
-  for (const auto& ev : hold.buffer()->definition_events()) {
-    if (ev) {
-      def_events.push_back(ev);
-      new_definition_events.push_back(ev);
+  absl::InlinedVector<PjRtDeviceEventRef, 2> def_events;
+  absl::InlinedVector<PjRtDeviceEventRef, 4> pending_events;
+  for (const PjRtDeviceEventRef& ev : hold.buffer()->definition_events()) {
+    if (!ev) {
+      continue;
+    }
+    PJRT_DeviceEvent_State state = ev.state();
+    if (state == PJRT_DeviceEvent_State_Ready) {
+      continue;
+    }
+    def_events.push_back(ev);
+    if (state == PJRT_DeviceEvent_State_Unavailable) {
+      pending_events.push_back(ev);
     }
   }
-  PjRtDeviceEventRefVector usage_events;
-  for (const auto& ev : hold.buffer()->usage_events()) {
-    if (ev) {
-      usage_events.push_back(ev);
-    }
+  PjRtDeviceEventRefVector usage_events =
+      hold.buffer()->GetPendingUsageDeviceEvents();
+  for (size_t i = 0; i < usage_events.size(); ++i) {
+    pending_events.push_back(usage_events[i].CopyRef());
   }
-  PjRtDeviceEventRefVector all_events =
-      hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
-  if (buf_client->event_tracking_enabled()) {
+  if (buf_client->event_tracking_enabled() && !pending_events.empty()) {
     buf_client->AddEventDependencies(
-        memory_space(), definition_event_promise.event(), all_events);
+        memory_space(), definition_event_promise.event(), pending_events);
   }
-  new_definition_events.push_back(definition_event);
+  absl::InlinedVector<PjRtDeviceEventRef, 2> new_definition_events = def_events;
+  new_definition_events.push_back(std::move(definition_event));
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<PjRtBuffer> new_buffer,
       buf_client->DefineBuffer(on_device_shape_, memory_space(), raw_buffer,
                                std::move(new_definition_events)));
   hold.ConfirmDonation();
 
-  auto [writable_promise, writable] = MakePromise<>();
-  RunWhenReady(all_events,
+  auto [writable_promise, writable] = MakePromise();
+  RunWhenReady(pending_events,
                [def_events = std::move(def_events),
                 writable_promise = std::move(writable_promise)]() mutable {
                  writable_promise.Set(GetErrors(def_events));
