@@ -47,6 +47,18 @@ namespace xla {
 // remainder chunk < 2 MiB, if any) allocated from a `HostMemoryAllocator`.
 class SwapChunkStorage {
  public:
+  // Maximum and minimum power-of-two chunk sizes. Every chunk except the
+  // optional final remainder (< `kMinChunkSizeBytes`) is at least
+  // `kMinChunkSizeBytes` bytes, and at most one chunk exists for each power of
+  // two strictly below `kMaxChunkSizeBytes` down to `kMinChunkSizeBytes`.
+  static constexpr size_t kMaxChunkSizeBytes = 8 * 1024 * 1024;
+  static constexpr size_t kMinChunkSizeBytes = 2 * 1024 * 1024;
+  static_assert(kMinChunkSizeBytes > 0 &&
+                (kMinChunkSizeBytes & (kMinChunkSizeBytes - 1)) == 0);
+  static_assert(kMaxChunkSizeBytes > 0 &&
+                (kMaxChunkSizeBytes & (kMaxChunkSizeBytes - 1)) == 0);
+  static_assert(kMinChunkSizeBytes <= kMaxChunkSizeBytes);
+
   struct Chunk {
     // Pinned host allocation for this chunk.
     HostMemoryAllocator::OwnedPtr data;
@@ -160,16 +172,18 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
 
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef dst_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event) override;
 
   // Schedules a direct chunked copy from `src_raw_buffer` into `this` swap
-  // buffer without allocating a contiguous host bounce buffer.
+  // buffer without allocating a contiguous host bounce buffer. Errors in
+  // `transfer_dependency_events` fail the copy; errors in `control_deps` are
+  // ignored.
   void ScheduleCopyFrom(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef src_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef src_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event);
